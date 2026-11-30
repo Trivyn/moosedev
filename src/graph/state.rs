@@ -47,7 +47,11 @@ pub(crate) const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime
 ///
 /// The store delta runs under the enrichment lock, so an enrichment computed
 /// from the pre-merge graph cannot commit after it (re-tagging a newly asserted
-/// quad as inferred, or clearing the stale flag set here). The ADR memo is
+/// quad as inferred, or clearing the stale flag set here). `apply` itself runs
+/// in a store transaction (the store's writer lock), so the order is
+/// enrichment lock, then store transaction — the order every enrichment-locked
+/// writer already uses; nothing takes the enrichment lock inside a store
+/// transaction. The ADR memo is
 /// invalidated after that lock is released: a memo read holds the memo lock
 /// and may enrich, so taking the memo lock under the enrichment lock could
 /// deadlock. It must not call `note_project_write` (recursion into the

@@ -29,6 +29,12 @@
 //! - **Dangling reference**: side X deleted subject S (S had quads as subject in B and has
 //!   none in X) while the other side added a quad that mentions S as subject or object. The
 //!   conflict is attributed to the added quad's subject.
+//! - **Dangling reference, deleted by the merge**: S had quads as subject in B, *both* sides
+//!   still have some, and the result has none: each side removed the quads of S the other
+//!   kept. Neither side deleted S, so the rule above never fires, yet every quad of the
+//!   result that mentions S as object now dangles, though each side alone was consistent.
+//!   Each such quad is a conflict on its subject. (A side that deleted S entirely is the rule
+//!   above, so the two rules never report the same deletion.)
 //! - **Blank node**: blank-node identity is not stable across files, so any input quad that
 //!   contains one (as subject, object, or inside a triple term) **fails closed** as a
 //!   [`ConflictReason::BlankNode`] conflict on that quad's subject. Conflicts rather than an
@@ -76,10 +82,14 @@ pub enum ConflictReason {
         ours: Vec<Term>,
         theirs: Vec<Term>,
     },
-    /// A new statement mentions `deleted`, which `deleted_on` removed entirely.
+    /// A statement in the result mentions `deleted`, a subject that was deleted.
+    /// `Some(side)`: that side removed every quad of `deleted`, and the other side added the
+    /// statement. `None`: no single side deleted it; each removed the quads of it the other
+    /// kept, so only the merge result lacks it, and the statement may come from either side
+    /// or from base.
     DanglingReference {
         deleted: NamedOrBlankNode,
-        deleted_on: Side,
+        deleted_on: Option<Side>,
     },
     /// An input quad with this subject contains a blank node (fail closed).
     BlankNode,
@@ -96,8 +106,12 @@ impl ConflictReason {
             }
             Self::DanglingReference {
                 deleted,
-                deleted_on,
-            } => format!("references {deleted}, deleted on {}", deleted_on.name()),
+                deleted_on: Some(side),
+            } => format!("references {deleted}, deleted on {}", side.name()),
+            Self::DanglingReference {
+                deleted,
+                deleted_on: None,
+            } => format!("references {deleted}, deleted by the merge"),
             Self::BlankNode => "blank node".to_string(),
             Self::NewShaclViolation { message } => format!("SHACL: {}", one_line(message)),
         }
@@ -174,6 +188,7 @@ pub fn three_way(base: &[Quad], ours: &[Quad], theirs: &[Quad]) -> MergeOutcome 
     let mut conflicts = competing_replacements(&replaced_o, &replaced_t, &only_o, &only_t);
     conflicts.extend(dangling_references(base, ours, &only_t, Side::Ours));
     conflicts.extend(dangling_references(base, theirs, &only_o, Side::Theirs));
+    conflicts.extend(merge_deleted_references(base, ours, theirs, &result));
     conflicts.extend(blank_node_conflicts([base, ours, theirs]));
 
     conflicts.sort_by_cached_key(|c| (c.subject.to_string(), c.reason.summary()));
@@ -249,18 +264,48 @@ fn dangling_references(
     other_only_adds: &[&Quad],
     deleted_on: Side,
 ) -> Vec<Conflict> {
-    let present: HashSet<NamedOrBlankNodeRef<'_>> =
-        side.iter().map(|q| q.subject.as_ref()).collect();
+    let present = subjects(side);
     let deleted: HashSet<NamedOrBlankNodeRef<'_>> = base
         .iter()
         .map(|q| q.subject.as_ref())
         .filter(|s| !present.contains(s))
         .collect();
+    references_to(&deleted, other_only_adds.iter().copied(), Some(deleted_on))
+}
+
+/// Subjects both sides kept but the result lost (each side removed what the other kept),
+/// referenced by any quad of the result.
+fn merge_deleted_references(
+    base: &[Quad],
+    ours: &[Quad],
+    theirs: &[Quad],
+    result: &[Quad],
+) -> Vec<Conflict> {
+    let (in_o, in_t, in_result) = (subjects(ours), subjects(theirs), subjects(result));
+    let deleted: HashSet<NamedOrBlankNodeRef<'_>> = base
+        .iter()
+        .map(|q| q.subject.as_ref())
+        .filter(|s| !in_result.contains(s) && in_o.contains(s) && in_t.contains(s))
+        .collect();
+    references_to(&deleted, result, None)
+}
+
+fn subjects(quads: &[Quad]) -> HashSet<NamedOrBlankNodeRef<'_>> {
+    quads.iter().map(|q| q.subject.as_ref()).collect()
+}
+
+/// A [`ConflictReason::DanglingReference`] for each quad that mentions a `deleted` node as
+/// subject or object, attributed to the quad's subject.
+fn references_to<'a>(
+    deleted: &HashSet<NamedOrBlankNodeRef<'_>>,
+    quads: impl IntoIterator<Item = &'a Quad>,
+    deleted_on: Option<Side>,
+) -> Vec<Conflict> {
     if deleted.is_empty() {
         return Vec::new();
     }
     let mut conflicts = Vec::new();
-    for q in other_only_adds {
+    for q in quads {
         let mentioned = std::iter::once(Some(q.subject.as_ref())).chain([object_node(&q.object)]);
         for node in mentioned.flatten().filter(|n| deleted.contains(n)) {
             conflicts.push(Conflict {
@@ -409,10 +454,17 @@ pub fn describe(conflict: &Conflict, quads: &[Quad]) -> String {
         }
         ConflictReason::DanglingReference {
             deleted,
-            deleted_on,
+            deleted_on: Some(side),
         } => format!(
             "a new statement references {deleted}, which {} deleted",
-            deleted_on.name()
+            side.name()
+        ),
+        ConflictReason::DanglingReference {
+            deleted,
+            deleted_on: None,
+        } => format!(
+            "references {deleted}, which the merge deleted: each side removed the statements \
+             about it that the other kept"
         ),
         ConflictReason::BlankNode => {
             "contains a blank node, whose identity is not stable across files".to_string()
@@ -623,7 +675,7 @@ mod tests {
                 subject: iri("urn:test:x").into(),
                 reason: ConflictReason::DanglingReference {
                     deleted: iri("urn:test:e").into(),
-                    deleted_on: Side::Ours,
+                    deleted_on: Some(Side::Ours),
                 },
             }]
         );
@@ -635,7 +687,85 @@ mod tests {
         assert!(matches!(
             outcome.conflicts[0].reason,
             ConflictReason::DanglingReference {
-                deleted_on: Side::Theirs,
+                deleted_on: Some(Side::Theirs),
+                ..
+            }
+        ));
+    }
+
+    /// Ours removes e's label, theirs removes e's other quad: neither deletes e, the result
+    /// has none of it.
+    fn split_deletion_of_e(b: &[Quad]) -> (Vec<Quad>, Vec<Quad>) {
+        let o = with(b.to_vec(), &[], &[label("urn:test:e", "entity e")]);
+        let t = with(b.to_vec(), &[], &[quad("urn:test:e", OTHER, lit("x"))]);
+        (o, t)
+    }
+
+    #[test]
+    fn reference_to_an_entity_the_merge_deleted_is_dangling() {
+        let b = base();
+        let (o, t) = split_deletion_of_e(&b);
+        let t = with(t, &[concerns("urn:test:x", "urn:test:e")], &[]);
+        let expected = vec![Conflict {
+            subject: iri("urn:test:x").into(),
+            reason: ConflictReason::DanglingReference {
+                deleted: iri("urn:test:e").into(),
+                deleted_on: None,
+            },
+        }];
+        let outcome = three_way(&b, &o, &t);
+        assert_eq!(outcome.conflicts, expected);
+        assert_eq!(three_way(&b, &t, &o).conflicts, expected, "symmetric");
+        assert!(
+            !outcome
+                .result
+                .iter()
+                .any(|q| q.subject == iri("urn:test:e").into()),
+            "the merge deleted e"
+        );
+        assert_eq!(
+            outcome.conflicts[0].reason.summary(),
+            "references <urn:test:e>, deleted by the merge"
+        );
+        assert!(describe(&outcome.conflicts[0], &t).contains("which the merge deleted"));
+
+        // A reference both sides kept from base dangles the same way.
+        let b2 = with(b.clone(), &[concerns("urn:test:y", "urn:test:e")], &[]);
+        let (o2, t2) = split_deletion_of_e(&b2);
+        let outcome = three_way(&b2, &o2, &t2);
+        assert_eq!(outcome.conflicts.len(), 1, "{:?}", outcome.conflicts);
+        assert_eq!(outcome.conflicts[0].subject, iri("urn:test:y").into());
+    }
+
+    #[test]
+    fn split_deletion_without_references_is_clean() {
+        let b = base();
+        let (o, t) = split_deletion_of_e(&b);
+        let result = clean_merge(&b, &o, &t);
+        assert!(!result.iter().any(|q| q.subject == iri("urn:test:e").into()));
+    }
+
+    #[test]
+    fn whole_deletion_is_reported_once_by_the_side_rule() {
+        // Ours deletes e entirely; theirs removes part of e and references it. The result
+        // lacks e too, but the side rule owns this deletion: one conflict, not two.
+        let b = base();
+        let o: Vec<Quad> = b
+            .iter()
+            .filter(|q| q.subject != iri("urn:test:e").into())
+            .cloned()
+            .collect();
+        let t = with(
+            b.clone(),
+            &[concerns("urn:test:x", "urn:test:e")],
+            &[label("urn:test:e", "entity e")],
+        );
+        let outcome = three_way(&b, &o, &t);
+        assert_eq!(outcome.conflicts.len(), 1, "{:?}", outcome.conflicts);
+        assert!(matches!(
+            outcome.conflicts[0].reason,
+            ConflictReason::DanglingReference {
+                deleted_on: Some(Side::Ours),
                 ..
             }
         ));

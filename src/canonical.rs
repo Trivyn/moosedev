@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use oxigraph::model::Quad;
-use oxigraph::store::Store;
+use oxigraph::store::{Store, Transaction};
 use sha2::{Digest, Sha256};
 
 use crate::export::{export_canonical_project, GraphDump};
@@ -202,6 +202,15 @@ pub fn sync_on_startup(store: &Store, data_dir: &Path) -> anyhow::Result<Startup
             let fallback_reason = match merge {
                 Merge::Clean(delta) => {
                     apply_delta(store, &delta)?;
+                    // The store now incorporates the text: record it before
+                    // publishing, as the runtime reconcile does (see
+                    // `write_through_with`), so a refused publication is merged
+                    // again later instead of looking synced.
+                    write_sync_point_best_effort(
+                        data_dir,
+                        text,
+                        text_hash.as_deref().unwrap_or_default(),
+                    );
                     let merged = export_canonical_project(store)?;
                     write_canonical_best_effort(
                         data_dir,
@@ -230,6 +239,7 @@ pub fn sync_on_startup(store: &Store, data_dir: &Path) -> anyhow::Result<Startup
                 }
             };
             let outcome = hydrate(store, text, ImportMode::Patch).map_err(unmergeable)?;
+            write_sync_point_best_effort(data_dir, text, text_hash.as_deref().unwrap_or_default());
             let union = export_canonical_project(store)?;
             let union_hash = sha256_hex(&union.text);
             write_canonical_best_effort(data_dir, &union.text, &union_hash, text_hash.as_deref());
@@ -275,7 +285,9 @@ impl std::error::Error for WriteThroughRefused {}
 /// (the store mutation) exactly once, propagate its error, and on success
 /// invalidate whatever the host derives from the project graph. It runs with
 /// the export lock held, so it must not write through itself (e.g. call
-/// `AppState::note_project_write`).
+/// `AppState::note_project_write`). `apply` runs inside a store transaction,
+/// which holds the store's writer lock: a lock the hook holds across `apply`
+/// must never be taken by a thread that is inside a store transaction.
 pub type ReconcileHook =
     Arc<dyn Fn(&mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> + Send + Sync>;
 
@@ -343,35 +355,78 @@ pub fn write_through_with(
             "it does not parse as canonical N-Quads (unresolved merge conflict markers?): {e:#}"
         ))
     })?;
-    let delta = match merge_external(data_dir, stamp.as_deref(), &dump.text, &theirs)? {
-        Merge::Clean(delta) => delta,
-        Merge::NoBase => {
-            return Err(refuse(format!(
+    let merge_or_refuse = |snapshot_text: &str| -> anyhow::Result<Delta> {
+        match merge_external(data_dir, stamp.as_deref(), snapshot_text, &theirs)? {
+            Merge::Clean(delta) => Ok(delta),
+            Merge::NoBase => Err(refuse(format!(
                 "there is no valid base snapshot ({}) to three-way merge it against",
                 base_path(data_dir).display()
-            )))
-        }
-        Merge::Conflicts(conflicts) => {
-            return Err(refuse(format!(
+            ))),
+            Merge::Conflicts(conflicts) => Err(refuse(format!(
                 "merging it with the local store conflicts:\n{conflicts}"
-            )))
+            ))),
         }
     };
+    // Merged once outside any lock, so an unmergeable file is refused without
+    // blocking store writers or enrichment.
+    let delta = merge_or_refuse(&dump.text)?;
 
-    // Applied as a delta against the snapshot, not a replace import: a capture
-    // that landed after the snapshot (writes run outside EXPORT_LOCK) is in
-    // neither side of the delta, so it survives and the re-export includes it.
+    // The delta must land on exactly the asserted state it was computed from:
+    // captures run outside EXPORT_LOCK, and one that touched the same quads
+    // after the snapshot (e.g. a retraction swapping the status the pull also
+    // replaced) would otherwise end up beside the pulled value. A store
+    // transaction holds the store's writer lock for its whole lifetime (the
+    // oxigraph fork's backend contract, shape (a), on both the memory and the
+    // RocksDB backend), and every oxigraph write — insert/remove/extend, SPARQL
+    // update, transactions; only the unused bulk loader bypasses it — takes that
+    // lock, so inside it the store's state is fixed: re-export, and if a capture landed
+    // since the snapshot, merge again against the current state (a capture that
+    // touched only other quads survives as an ours-side change; one competing
+    // with the pull now conflicts and refuses). No retry loop is needed — the
+    // recomputed delta is applied in the same transaction it was computed in.
+    let mut applied = None;
+    let mut reconcile = || -> anyhow::Result<()> {
+        let txn = store
+            .start_transaction()
+            .map_err(|e| anyhow::anyhow!("canonical reconcile transaction: {e}"))?;
+        let current = export_canonical_project(store)?;
+        let recomputed;
+        let delta = if current.text == dump.text {
+            &delta
+        } else {
+            recomputed = merge_or_refuse(&current.text)?;
+            &recomputed
+        };
+        apply_delta_in(store, txn, delta)?;
+        applied = Some((delta.insert.len(), delta.remove.len()));
+        Ok(())
+    };
     match hook {
-        Some(hook) => hook(&mut || apply_delta(store, &delta))?,
-        None => apply_delta(store, &delta)?,
+        Some(hook) => hook(&mut reconcile)?,
+        None => reconcile()?,
     }
+    let (inserted, removed) =
+        applied.ok_or_else(|| anyhow::anyhow!("canonical reconcile hook did not apply"))?;
+
+    // The store now incorporates the on-disk text: record that as the sync
+    // point BEFORE publishing (Constraint c031d086). If publication is then
+    // refused (the file changed again, e.g. a checkout restored the old base)
+    // or the process dies, the next write sees disk != stamp and three-way
+    // merges with this text as the base — honoring the second change — instead
+    // of a stale stamp making the reverted file look synced and the plain
+    // export silently undoing the revert. Delta first, sync point second: the
+    // reverse order plus a crash would mark the pulled file synced while the
+    // store lacks it. The residual window is a crash (or a failed sync-point
+    // write) between the delta commit and this write, followed by the file
+    // reverting to the old base before the next sync: the old stamp then
+    // matches and the delta's removals are exported over the revert.
+    let on_disk_hash = on_disk_hash.expect("hashed with the file");
+    write_sync_point(data_dir, &on_disk, &on_disk_hash)?;
+
     let merged = export_canonical_project(store)?;
     let hash = sha256_hex(&merged.text);
-    write_canonical(data_dir, &merged.text, &hash, on_disk_hash.as_deref())?;
-    Ok(WriteThrough::Reconciled {
-        inserted: delta.insert.len(),
-        removed: delta.remove.len(),
-    })
+    write_canonical(data_dir, &merged.text, &hash, Some(&on_disk_hash))?;
+    Ok(WriteThrough::Reconciled { inserted, removed })
 }
 
 /// Outcome of merging an externally changed `kg.nq` into a store snapshot.
@@ -454,11 +509,22 @@ impl Delta {
 }
 
 /// Apply `delta` in one transaction. It only touches quads that differ between
-/// the snapshot and the merge result, so concurrent writes outside it survive.
-/// The snapshot is the canonical export (asserted quads only); inferred edges
-/// of removed quads are dropped and re-derived by the next enrichment, which
-/// the caller triggers by marking them stale.
+/// the snapshot and the merge result. The snapshot is the canonical export
+/// (asserted quads only); inferred edges of removed quads are dropped and
+/// re-derived by the next enrichment, which the caller triggers by marking
+/// them stale. Startup uses this directly (no concurrent writers); the runtime
+/// reconcile verifies its snapshot first (see [`write_through_with`]).
 fn apply_delta(store: &Store, delta: &Delta) -> anyhow::Result<()> {
+    let txn = store
+        .start_transaction()
+        .map_err(|e| anyhow::anyhow!("canonical reconcile transaction: {e}"))?;
+    apply_delta_in(store, txn, delta)
+}
+
+/// Apply `delta` within `txn` and commit it. `store` is read (not written)
+/// for inference tags: `txn` holds the store's writer lock, so those reads
+/// see exactly the state `txn` commits onto.
+fn apply_delta_in(store: &Store, mut txn: Transaction<'_>, delta: &Delta) -> anyhow::Result<()> {
     if delta.is_empty() {
         return Ok(());
     }
@@ -475,9 +541,6 @@ fn apply_delta(store: &Store, delta: &Delta) -> anyhow::Result<()> {
             &delta.insert,
         )?
     };
-    let mut txn = store
-        .start_transaction()
-        .map_err(|e| anyhow::anyhow!("canonical reconcile transaction: {e}"))?;
     for quad in delta.remove.iter().chain(&tags) {
         txn.remove(quad.as_ref());
     }
@@ -1152,6 +1215,116 @@ mod tests {
         assert!(has(&store, &label(5)), "the racing capture survives");
         assert!(has(&store, &label(9)) && !has(&store, &label(1)));
         assert!(canonical_text(&dir).contains("rec5"));
+        assert_synced_to_store(&store, &dir);
+    }
+
+    /// A capture that replaced the same status as the pull, after the snapshot
+    /// but before the delta: applying the stale delta would leave BOTH statuses.
+    /// The reconcile re-merges against the current state, which conflicts, so it
+    /// refuses and nothing is applied or published.
+    #[test]
+    fn capture_competing_with_the_pull_after_the_snapshot_is_refused() {
+        let (store, dir) = throttle_fixture("race-status");
+        store.insert(&label(1)).unwrap();
+        store.insert(&status(1, "accepted")).unwrap();
+        write_through(&store, &dir).unwrap();
+        std::fs::write(
+            canonical_path(&dir),
+            nquads(&[label(1), status(1, "superseded")]),
+        )
+        .unwrap();
+        let before = sync_files(&dir);
+
+        let racing = store.clone();
+        let hook: ReconcileHook = Arc::new(move |apply| {
+            // A retraction lands after the snapshot the delta was computed from.
+            racing.remove(&status(1, "accepted")).unwrap();
+            racing.insert(&status(1, "deprecated")).unwrap();
+            apply()
+        });
+        let err = write_through_with(&store, &dir, Some(&hook)).unwrap_err();
+
+        assert!(err.is::<WriteThroughRefused>(), "{err}");
+        assert!(err.to_string().contains("competing replacement"), "{err}");
+        assert!(has(&store, &status(1, "deprecated")), "the capture stands");
+        assert!(
+            !has(&store, &status(1, "superseded")),
+            "the stale delta was not applied: one status, not two"
+        );
+        assert_eq!(sync_files(&dir), before, "kg.nq/base/stamp untouched");
+    }
+
+    /// Base {1, 2}; the pull (T1) removed rec2; then, after the delta and
+    /// before publication, a checkout restored the base. Returns the store
+    /// (delta applied, plus a local rec3) and T1.
+    fn refused_publication_fixture(tag: &str) -> (Store, PathBuf, String) {
+        let (store, dir) = throttle_fixture(tag);
+        store.insert(&label(1)).unwrap();
+        store.insert(&label(2)).unwrap();
+        write_through(&store, &dir).unwrap();
+        let base = canonical_text(&dir);
+        let pulled = nquads(&[label(1)]);
+        std::fs::write(canonical_path(&dir), &pulled).unwrap();
+        insert_record(&store, 3);
+
+        let restore = (canonical_path(&dir), base.clone());
+        let hook: ReconcileHook = Arc::new(move |apply| {
+            apply()?;
+            std::fs::write(&restore.0, &restore.1).unwrap(); // `git checkout`
+            Ok(())
+        });
+        let err = write_through_with(&store, &dir, Some(&hook)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed on disk during the export"),
+            "{err}"
+        );
+        assert!(!has(&store, &label(2)), "the delta was applied");
+        assert_eq!(canonical_text(&dir), base, "publication was refused");
+        (store, dir, pulled)
+    }
+
+    #[test]
+    fn refused_publication_leaves_the_sync_point_at_the_pulled_text() {
+        let (_store, dir, pulled) = refused_publication_fixture("refused-sync-point");
+        assert_eq!(
+            std::fs::read_to_string(base_path(&dir)).unwrap(),
+            pulled,
+            "base is the text the store incorporated"
+        );
+        assert_eq!(read_stamp(&dir).unwrap(), sha256_hex(&pulled));
+    }
+
+    /// The restored base differs from the stamp (T1), so the next capture
+    /// merges it instead of exporting over it: the revert re-adds rec2.
+    #[test]
+    fn write_after_a_refused_publication_honors_the_revert() {
+        let (store, dir, _) = refused_publication_fixture("refused-next-write");
+        insert_record(&store, 4);
+        assert!(matches!(
+            write_through(&store, &dir).unwrap(),
+            WriteThrough::Reconciled { .. }
+        ));
+        for n in [1, 2, 3, 4] {
+            assert!(has(&store, &label(n)), "rec{n}");
+            assert!(
+                canonical_text(&dir).contains(&format!("\"rec{n}\"")),
+                "rec{n}"
+            );
+        }
+        assert_synced_to_store(&store, &dir);
+    }
+
+    /// Crash after the sync point, before publication: startup sees text (the
+    /// restored base) != stamp (T1) and store != stamp, and merges over T1.
+    #[test]
+    fn startup_after_a_refused_publication_honors_the_revert() {
+        let (store, dir, _) = refused_publication_fixture("refused-startup");
+        let sync = sync_on_startup(&store, &dir).unwrap();
+        assert_eq!(sync.action, StartupAction::MergeDiverged);
+        for n in [1, 2, 3] {
+            assert!(has(&store, &label(n)), "rec{n}");
+        }
         assert_synced_to_store(&store, &dir);
     }
 

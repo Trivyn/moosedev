@@ -275,6 +275,9 @@ A conflict is one of:
 - One side replaced a record's value for a predicate (for example a lifecycle
   status flip) and the other side added a different value for it.
 - One side added a statement that refers to a record the other side deleted.
+- The merge deleted a record that neither side deleted, because each side
+  removed the statements about it that the other kept, and a statement in the
+  result still refers to it.
 - A SHACL violation that is not present in either side on its own.
 
 Edits to different predicates of one record, and a removal on one side against

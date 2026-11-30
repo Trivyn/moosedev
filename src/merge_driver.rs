@@ -278,12 +278,13 @@ impl ShaclChecker {
     }
 
     /// Violation-severity results for `quads` as the project graph, by key. Warnings are
-    /// advisories and never affect conformance (as in `validate_project`).
+    /// advisories and never affect conformance (as in `validate_project`). Unlike
+    /// `validate_project`, this includes the code shapes (see `run_merge_shacl_on`).
     fn violations(&self, quads: &[Quad]) -> anyhow::Result<BTreeMap<ViolationKey, ShaclViolation>> {
         let graph = NamedNodeRef::new(PROJECT_KG_GRAPH_IRI)?;
         self.store.clear_graph(graph)?;
         self.store.extend(quads.iter().cloned())?;
-        let report = crate::validation::run_project_shacl_on(&self.store)?;
+        let report = crate::validation::run_merge_shacl_on(&self.store)?;
         Ok(report
             .violations
             .into_iter()
@@ -672,6 +673,60 @@ mod tests {
         );
         assert!(
             log.contains("<urn:test:X> \"antipattern X\": new SHACL violation: ClassConstraintComponent on violates"),
+            "{log}"
+        );
+    }
+
+    const CODE: &str = "https://trivyn.io/ontologies/software/code#";
+
+    fn code(local: &str) -> NamedNode {
+        iri(&format!("{CODE}{local}"))
+    }
+
+    /// Base: a CodeEntity carrying what CodeEntityShape requires, with no role, and two
+    /// CodeRole individuals. Ours gives it one role and theirs the other.
+    fn role_interaction() -> (Vec<Quad>, Vec<Quad>, Vec<Quad>) {
+        let string = |v: &str| Literal::new_simple_literal(v);
+        let entity = "urn:test:fn";
+        let mut b = vec![
+            quad(entity, rdf::TYPE.into_owned(), code("CodeEntity")),
+            label(entity, "entity fn"),
+            quad(entity, code("hasSubstrateSymbol"), string("scip . fn().")),
+            quad(entity, code("hasEntityKind"), string("Function")),
+        ];
+        for role in ["urn:test:role/glue", "urn:test:role/boundary"] {
+            b.push(quad(role, rdf::TYPE.into_owned(), code("CodeRole")));
+        }
+        let plays = |role: &str| quad(entity, code("playsRole"), iri(role));
+        let o = with(b.clone(), &[plays("urn:test:role/glue")], &[]);
+        let t = with(b.clone(), &[plays("urn:test:role/boundary")], &[]);
+        (b, o, t)
+    }
+
+    #[test]
+    fn code_shape_max_count_broken_only_by_the_merge_is_a_conflict() {
+        let (b, o, t) = role_interaction();
+        let checker = ShaclChecker::new(&ontology_dir()).unwrap();
+        for side in [&b, &o, &t] {
+            let v = checker.violations(side).unwrap();
+            assert!(v.is_empty(), "side must conform: {v:#?}");
+        }
+        // No side removed a playsRole value, so this is not a competing replacement: only
+        // the SHACL layer can catch it.
+        assert!(
+            kg_merge::three_way(&b, &o, &t).is_clean(),
+            "structurally clean"
+        );
+
+        let files = write_files("shacl-code", &nq(&b), &nq(&o), &nq(&t));
+        let (outcome, written, log) = drive(&files);
+        assert_eq!(outcome, DriverOutcome::Conflicted { conflicts: 1 }, "{log}");
+        assert!(
+            written.contains("<<<<<<< ours (moosedev-kg: SHACL: MaxCountConstraintComponent"),
+            "{written}"
+        );
+        assert!(
+            log.contains("<urn:test:fn> \"entity fn\": new SHACL violation: MaxCountConstraintComponent on playsRole"),
             "{log}"
         );
     }
