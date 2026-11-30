@@ -41,6 +41,49 @@ pub(crate) const LABEL_PROPERTY_LOCAL: &str = "labelProperty";
 pub(crate) const DEFAULT_LIFECYCLE_STATUS: &str = "accepted";
 pub(crate) const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 
+/// The canonical write-through's reconcile hook: refresh what
+/// [`AppState::note_project_write`] and the raw HTTP import refresh, after a
+/// runtime `git pull` was merged into the store behind AppState's caches.
+///
+/// The store delta runs under the enrichment lock, so an enrichment computed
+/// from the pre-merge graph cannot commit after it (re-tagging a newly asserted
+/// quad as inferred, or clearing the stale flag set here). The ADR memo is
+/// invalidated after that lock is released: a memo read holds the memo lock
+/// and may enrich, so taking the memo lock under the enrichment lock could
+/// deadlock. It must not call `note_project_write` (recursion into the
+/// throttle, which holds the export lock).
+///
+/// Dense (instance) vectors are not refreshed: records pulled at runtime are
+/// found lexically but not by the dense seed channel until the next restart
+/// reconciles the instance index. Acceptable for a rare path.
+fn reconcile_hook(
+    entity_index: &Arc<EntityIndexCache>,
+    inferred_stale: &Arc<std::sync::atomic::AtomicBool>,
+    project_write_generation: &Arc<AtomicU64>,
+    enrich_lock: &Arc<std::sync::Mutex<()>>,
+    adr_memo: &Arc<crate::adrs::AdrSetMemo>,
+) -> crate::canonical::ReconcileHook {
+    let entity_index = entity_index.clone();
+    let inferred_stale = inferred_stale.clone();
+    let project_write_generation = project_write_generation.clone();
+    let enrich_lock = enrich_lock.clone();
+    let adr_memo = adr_memo.clone();
+    Arc::new(move |apply| {
+        {
+            let _enrich_guard = enrich_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            apply()?;
+            inferred_stale.store(true, Ordering::Release);
+        }
+        entity_index.invalidate_graph(PROJECT_KG_GRAPH_IRI);
+        adr_memo.invalidate(|| {
+            project_write_generation.fetch_add(1, Ordering::Release);
+        });
+        Ok(())
+    })
+}
+
 /// Open the persistent Oxigraph store under a MOOSEDev data directory.
 pub fn open_store(data_dir: &Path) -> anyhow::Result<Store> {
     Store::open(data_dir.join("kg")).map_err(|e| anyhow::anyhow!("open persistent store: {e}"))
@@ -167,15 +210,17 @@ pub struct AppState {
     /// Set true by any write that changes the project graph; drained by
     /// [`AppState::ensure_enriched`] before a read, so GROWL re-materializes the
     /// inferred inverse/subproperty edges lazily — one pass per capture burst.
-    pub inferred_stale: std::sync::atomic::AtomicBool,
+    /// Shared (`Arc`) with the canonical reconcile hook, as are the generation,
+    /// the enrichment lock and the ADR memo.
+    pub inferred_stale: Arc<std::sync::atomic::AtomicBool>,
     /// Monotonic signal for consumers that need to observe project-graph writes.
-    project_write_generation: AtomicU64,
+    project_write_generation: Arc<AtomicU64>,
     /// Keeps the committed canonical text (`kg.nq`) in step with project-graph
     /// writes: isolated captures export synchronously, bulk bursts coalesce to
     /// a single trailing export once the burst goes quiet.
     canonical_throttle: crate::canonical::WriteThrottle,
     /// Serializes enrichment so concurrent reads enrich at most once.
-    enrich_lock: std::sync::Mutex<()>,
+    enrich_lock: Arc<std::sync::Mutex<()>>,
     /// Serializes ratification-queue check-and-write transitions. Oxigraph
     /// transactions make each individual write atomic, while this lock keeps
     /// proposal deduplication, judgment-axis exclusivity, and queue lifecycle
@@ -183,7 +228,7 @@ pub struct AppState {
     proposal_write_lock: std::sync::Mutex<()>,
     /// Memo of the last rendered ADR set, keyed on `project_write_generation`
     /// (see [`crate::adrs::generate_adr_set_cached`]).
-    pub adr_memo: crate::adrs::AdrSetMemo,
+    pub adr_memo: Arc<crate::adrs::AdrSetMemo>,
     /// The address the HTTP UI is currently serving, published by
     /// `spawn_http_if_enabled` and withdrawn if that task ends. Workbench-URL
     /// rendering reads this — never the crash-stale `http.addr` hint used by
@@ -236,6 +281,19 @@ impl AppState {
         let capture = CapturePredicates::resolve(&arch)?;
         let catalogue = build_relation_catalogue(&store);
         let entity_index = Arc::new(EntityIndexCache::new(64));
+        // Start stale so the first read after startup materializes inferred edges.
+        let inferred_stale = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let project_write_generation = Arc::new(AtomicU64::new(0));
+        let enrich_lock = Arc::new(std::sync::Mutex::new(()));
+        let adr_memo = Arc::new(crate::adrs::AdrSetMemo::default());
+        let canonical_throttle =
+            crate::canonical::WriteThrottle::default().with_reconcile_hook(reconcile_hook(
+                &entity_index,
+                &inferred_stale,
+                &project_write_generation,
+                &enrich_lock,
+                &adr_memo,
+            ));
 
         let llm_configured = llm_cfg.configured;
         let llm_context_window_tokens = llm_cfg.context_window_tokens;
@@ -314,13 +372,12 @@ impl AppState {
             substrate_reload_lock: std::sync::Mutex::new(()),
             failed_substrate_generation: std::sync::Mutex::new(None),
             reindex_nudger: RwLock::new(None),
-            // Start stale so the first read after startup materializes inferred edges.
-            inferred_stale: std::sync::atomic::AtomicBool::new(true),
-            project_write_generation: AtomicU64::new(0),
-            canonical_throttle: crate::canonical::WriteThrottle::default(),
-            enrich_lock: std::sync::Mutex::new(()),
+            inferred_stale,
+            project_write_generation,
+            canonical_throttle,
+            enrich_lock,
             proposal_write_lock: std::sync::Mutex::new(()),
-            adr_memo: crate::adrs::AdrSetMemo::default(),
+            adr_memo,
             http_addr: RwLock::new(None),
         })
     }
