@@ -239,10 +239,78 @@ state are local caches:
 ```
 
 If the file and store both changed since their last synchronization, MOOSEDev
-merges them as a union and warns. If `kg.nq` is invalid, including unresolved
+three-way merges them against the last synchronized text (`kg.nq.base`, a local
+file). If that merge is not clean, or there is no valid base, it merges them as
+a union and warns. If `kg.nq` is invalid, including unresolved
 merge-conflict markers, startup stops instead of overwriting it. Provenance is
 kept in a separate local graph and is not included in the committed project
 file.
+
+### Merging kg.nq across branches
+
+Git's line merge conflicts on `kg.nq` even when two branches add different
+quads, because the file is sorted. `moosedev merge-kg` is a git merge driver
+that merges at the quad level instead:
+
+```sh
+moosedev merge-kg BASE OURS THEIRS [PATH]
+```
+
+Git passes it `%O %A %B %P`. It writes the result into `OURS`, in canonical
+order. `PATH` is used only in messages. The result is the quads both sides
+have, plus every quad either side added; a quad either side removed stays
+removed. It needs no running server and does not open the store.
+
+Exit codes:
+
+- `0`: clean merge, and the project's SHACL shapes report nothing that is new.
+- `1`: conflict. `OURS` holds the merge with conflict markers. Also returned
+  when the driver hits an error (for example an input that does not parse) and
+  falls back to git's own text merge of the three files. That fallback result
+  is unverified, so the exit code is `1` even if the text merge was clean.
+- `2`: the driver failed and the text merge failed too. `OURS` is unchanged.
+
+A conflict is one of:
+
+- One side replaced a record's value for a predicate (for example a lifecycle
+  status flip) and the other side added a different value for it.
+- One side added a statement that refers to a record the other side deleted.
+- A SHACL violation that is not present in either side on its own.
+
+Edits to different predicates of one record, and a removal on one side against
+an addition on the other, are not conflicts.
+
+To resolve a conflict, edit each `<<<<<<< ours (moosedev-kg: ...)` block in
+`kg.nq`. The block holds that record's lines from ours, then `=======`, then
+its lines from theirs. Keep the lines that should survive, delete the marker
+lines, and `git add .moosedev/kg.nq`. A server refuses to start on a file that
+still has markers.
+
+`moosedev init` adds this line to `.gitattributes` (committed) and registers
+the driver in the clone's `.git/config`. Without `init`, do both by hand:
+
+```sh
+git config merge.moosedev-kg.name "moosedev kg.nq quad-level merge"
+git config merge.moosedev-kg.driver "moosedev merge-kg %O %A %B %P"
+echo '/.moosedev/kg.nq merge=moosedev-kg' >> .gitattributes
+```
+
+The driver command is per clone, so each clone runs `moosedev init` or the
+two `git config` commands once. The server warns at startup when
+`.gitattributes` declares the driver but the clone has not registered it; git
+then falls back to a text merge.
+
+Do not use `merge=union` for `kg.nq`. It re-adds quads that a supersession
+removed, so a record ends up with two lifecycle statuses.
+
+#### A running server and a changed file
+
+A running server does not overwrite a `kg.nq` that changed underneath it, for
+example after `git pull`. On the next capture it three-way merges the change
+into its store against `kg.nq.base`, then exports. If the change conflicts
+with the store, does not parse, or the file is mid-merge, the server refuses
+the write and leaves `kg.nq` as it is. Restarting the server reconciles the
+file too.
 
 For an offline backup or transfer, stop the daemon and use the CLI:
 
