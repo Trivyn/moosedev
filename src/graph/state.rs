@@ -41,6 +41,89 @@ pub(crate) const LABEL_PROPERTY_LOCAL: &str = "labelProperty";
 pub(crate) const DEFAULT_LIFECYCLE_STATUS: &str = "accepted";
 pub(crate) const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 
+/// The canonical write-through's reconcile hook: refresh what
+/// [`AppState::note_project_write`] and the raw HTTP import refresh, after a
+/// runtime `git pull` was merged into the store behind AppState's caches.
+///
+/// The throttle runs this hook holding the proposal-write lock (its writer
+/// gate, see [`crate::canonical::WriteThrottle::with_writer_gate`]), so the
+/// reconcile cannot commit between a lifecycle/capture writer's preflight read
+/// and its write. The store delta runs under the enrichment lock, so an
+/// enrichment computed from the pre-merge graph cannot commit after it
+/// (re-tagging a newly asserted quad as inferred, or clearing the stale flag
+/// set here). `apply` itself runs in a store transaction (the store's writer
+/// lock).
+///
+/// Lock order: proposal-write lock → canonical export lock → enrichment lock →
+/// store transaction. Proposal writers take enrichment inside the proposal lock
+/// (`retire_component`, `unrelate`) and write through (export lock) from
+/// inside it (`proposals.rs`, `capture_decision_point`, the HTTP import);
+/// enrichment never takes the proposal lock, and nothing takes the enrichment
+/// lock inside a store transaction. The one inverted edge — the synchronous
+/// export reaching the gate under the export lock — is a try-lock that defers
+/// rather than waits. The ADR memo is invalidated after the enrichment lock is
+/// released: a memo read holds the memo lock and may enrich, so taking the
+/// memo lock under the enrichment lock could deadlock. It must not call
+/// `note_project_write` (recursion into the throttle, which holds the export
+/// lock).
+///
+/// Dense (instance) vectors are not refreshed: records pulled at runtime are
+/// found lexically but not by the dense seed channel until the next restart
+/// reconciles the instance index. Acceptable for a rare path.
+fn reconcile_hook(
+    entity_index: &Arc<EntityIndexCache>,
+    inferred_stale: &Arc<std::sync::atomic::AtomicBool>,
+    project_write_generation: &Arc<AtomicU64>,
+    enrich_lock: &Arc<std::sync::Mutex<()>>,
+    adr_memo: &Arc<crate::adrs::AdrSetMemo>,
+) -> crate::canonical::ReconcileHook {
+    let entity_index = entity_index.clone();
+    let inferred_stale = inferred_stale.clone();
+    let project_write_generation = project_write_generation.clone();
+    let enrich_lock = enrich_lock.clone();
+    let adr_memo = adr_memo.clone();
+    Arc::new(move |apply| {
+        {
+            let _enrich_guard = enrich_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            apply()?;
+            inferred_stale.store(true, Ordering::Release);
+        }
+        entity_index.invalidate_graph(PROJECT_KG_GRAPH_IRI);
+        adr_memo.invalidate(|| {
+            project_write_generation.fetch_add(1, Ordering::Release);
+        });
+        Ok(())
+    })
+}
+
+/// The canonical reconcile's merge check: the `merge-kg` driver's SHACL check
+/// ([`crate::merge_shacl::ShaclChecker::new_violations`]), so a runtime `git pull`
+/// is refused when merging it would introduce a violation, just as `git merge`
+/// would be.
+///
+/// The checker copies the ontology and shape graphs out of the live store, which
+/// bootstrap loaded them into, on the first check, and keeps them. It validates
+/// in its own in-memory store, never the live one, so it is safe inside the
+/// reconcile's store transaction. Its swap lock is a leaf: nothing is taken
+/// under it. The common path checks under the export lock only; a merge
+/// recomputed inside the transaction is checked there too (rare).
+fn merge_shacl_check(store: &Store) -> crate::canonical::MergeCheck {
+    let live = store.clone();
+    let checker = std::sync::OnceLock::new();
+    Arc::new(move |result, ours, theirs| {
+        let checker = match checker.get() {
+            Some(checker) => checker,
+            None => {
+                let built = crate::merge_shacl::ShaclChecker::from_store(&live)?;
+                checker.get_or_init(|| built)
+            }
+        };
+        checker.new_violations(result, ours, theirs)
+    })
+}
+
 /// Open the persistent Oxigraph store under a MOOSEDev data directory.
 pub fn open_store(data_dir: &Path) -> anyhow::Result<Store> {
     Store::open(data_dir.join("kg")).map_err(|e| anyhow::anyhow!("open persistent store: {e}"))
@@ -167,23 +250,27 @@ pub struct AppState {
     /// Set true by any write that changes the project graph; drained by
     /// [`AppState::ensure_enriched`] before a read, so GROWL re-materializes the
     /// inferred inverse/subproperty edges lazily — one pass per capture burst.
-    pub inferred_stale: std::sync::atomic::AtomicBool,
+    /// Shared (`Arc`) with the canonical reconcile hook, as are the generation,
+    /// the enrichment lock and the ADR memo.
+    pub inferred_stale: Arc<std::sync::atomic::AtomicBool>,
     /// Monotonic signal for consumers that need to observe project-graph writes.
-    project_write_generation: AtomicU64,
+    project_write_generation: Arc<AtomicU64>,
     /// Keeps the committed canonical text (`kg.nq`) in step with project-graph
     /// writes: isolated captures export synchronously, bulk bursts coalesce to
     /// a single trailing export once the burst goes quiet.
     canonical_throttle: crate::canonical::WriteThrottle,
     /// Serializes enrichment so concurrent reads enrich at most once.
-    enrich_lock: std::sync::Mutex<()>,
+    enrich_lock: Arc<std::sync::Mutex<()>>,
     /// Serializes ratification-queue check-and-write transitions. Oxigraph
     /// transactions make each individual write atomic, while this lock keeps
     /// proposal deduplication, judgment-axis exclusivity, and queue lifecycle
-    /// preconditions in the same critical section as their writes.
-    proposal_write_lock: std::sync::Mutex<()>,
+    /// preconditions in the same critical section as their writes. Shared with
+    /// the canonical throttle as its writer gate, so a runtime `kg.nq`
+    /// reconcile never commits inside such a section.
+    proposal_write_lock: Arc<std::sync::Mutex<()>>,
     /// Memo of the last rendered ADR set, keyed on `project_write_generation`
     /// (see [`crate::adrs::generate_adr_set_cached`]).
-    pub adr_memo: crate::adrs::AdrSetMemo,
+    pub adr_memo: Arc<crate::adrs::AdrSetMemo>,
     /// The address the HTTP UI is currently serving, published by
     /// `spawn_http_if_enabled` and withdrawn if that task ends. Workbench-URL
     /// rendering reads this — never the crash-stale `http.addr` hint used by
@@ -236,6 +323,22 @@ impl AppState {
         let capture = CapturePredicates::resolve(&arch)?;
         let catalogue = build_relation_catalogue(&store);
         let entity_index = Arc::new(EntityIndexCache::new(64));
+        // Start stale so the first read after startup materializes inferred edges.
+        let inferred_stale = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let project_write_generation = Arc::new(AtomicU64::new(0));
+        let enrich_lock = Arc::new(std::sync::Mutex::new(()));
+        let adr_memo = Arc::new(crate::adrs::AdrSetMemo::default());
+        let proposal_write_lock = Arc::new(std::sync::Mutex::new(()));
+        let canonical_throttle = crate::canonical::WriteThrottle::default()
+            .with_reconcile_hook(reconcile_hook(
+                &entity_index,
+                &inferred_stale,
+                &project_write_generation,
+                &enrich_lock,
+                &adr_memo,
+            ))
+            .with_merge_check(merge_shacl_check(&store))
+            .with_writer_gate(proposal_write_lock.clone());
 
         let llm_configured = llm_cfg.configured;
         let llm_context_window_tokens = llm_cfg.context_window_tokens;
@@ -314,13 +417,12 @@ impl AppState {
             substrate_reload_lock: std::sync::Mutex::new(()),
             failed_substrate_generation: std::sync::Mutex::new(None),
             reindex_nudger: RwLock::new(None),
-            // Start stale so the first read after startup materializes inferred edges.
-            inferred_stale: std::sync::atomic::AtomicBool::new(true),
-            project_write_generation: AtomicU64::new(0),
-            canonical_throttle: crate::canonical::WriteThrottle::default(),
-            enrich_lock: std::sync::Mutex::new(()),
-            proposal_write_lock: std::sync::Mutex::new(()),
-            adr_memo: crate::adrs::AdrSetMemo::default(),
+            inferred_stale,
+            project_write_generation,
+            canonical_throttle,
+            enrich_lock,
+            proposal_write_lock,
+            adr_memo,
             http_addr: RwLock::new(None),
         })
     }
@@ -1029,5 +1131,300 @@ mod tests {
             state.resolve_object_property("concerns").unwrap(),
             format!("{ARCH}concerns")
         );
+    }
+
+    // ---- the proposal-write lock gates the runtime kg.nq reconcile ----
+
+    use oxigraph::model::{GraphNameRef, Literal, NamedNodeRef, Quad, Term};
+
+    /// The record's lifecycle status quads in the project graph.
+    fn status_quads(state: &AppState, iri: &str) -> Vec<Quad> {
+        let graph = GraphNameRef::NamedNode(NamedNodeRef::new(PROJECT_KG_GRAPH_IRI).unwrap());
+        state
+            .store
+            .quads_for_pattern(
+                Some(NamedNodeRef::new(iri).unwrap().into()),
+                Some(NamedNodeRef::new(&state.capture.status).unwrap()),
+                None,
+                Some(graph),
+            )
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn statuses(state: &AppState, iri: &str) -> Vec<String> {
+        let mut values: Vec<String> = status_quads(state, iri)
+            .into_iter()
+            .map(|q| match q.object {
+                Term::Literal(lit) => lit.value().to_string(),
+                other => other.to_string(),
+            })
+            .collect();
+        values.sort();
+        values
+    }
+
+    /// `quad` with its literal object's value replaced by `value`.
+    fn with_status(quad: &Quad, value: &str) -> Quad {
+        let Term::Literal(lit) = &quad.object else {
+            panic!("status is a literal: {quad}");
+        };
+        let mut out = quad.clone();
+        out.object = Literal::new_typed_literal(value, lit.datatype().into_owned()).into();
+        out
+    }
+
+    /// (kg.nq, base, stamp) bytes.
+    fn sync_files(dir: &Path) -> [Option<Vec<u8>>; 3] {
+        [
+            crate::canonical::canonical_path(dir),
+            crate::canonical::base_path(dir),
+            crate::canonical::stamp_path(dir),
+        ]
+        .map(|p| std::fs::read(p).ok())
+    }
+
+    /// An `accepted` record exported to kg.nq, then a `git pull` that
+    /// supersedes it on disk. Returns the state, the record IRI and its
+    /// `accepted` status quad.
+    fn pulled_supersession(name: &str) -> (AppState, String, Quad) {
+        let state = bootstrap_test_state(name);
+        let input = super::super::RecordInput {
+            class_iri: state.resolve_class("ArchitecturalDecision").unwrap(),
+            class_local: "ArchitecturalDecision".to_string(),
+            properties: vec![
+                (moose::RDFS_LABEL.to_string(), "Gated reconcile".to_string()),
+                (state.capture.status.clone(), "accepted".to_string()),
+            ],
+        };
+        let iri = super::super::record_instance(&state, &input, "test-agent", chrono::Utc::now())
+            .unwrap();
+        state.note_project_write();
+        let [accepted] = status_quads(&state, &iri).try_into().unwrap();
+
+        let kg = crate::canonical::canonical_path(&state.data_dir);
+        let text = std::fs::read_to_string(&kg).unwrap();
+        assert!(text.contains(&accepted.to_string()), "exported");
+        let pulled = crate::graph_import::parse_canonical(&text)
+            .unwrap()
+            .into_iter()
+            .map(|q| {
+                if q == accepted {
+                    with_status(&q, "superseded")
+                } else {
+                    q
+                }
+            });
+        std::fs::write(&kg, crate::export::canonical_nquads(pulled).unwrap()).unwrap();
+        (state, iri, accepted)
+    }
+
+    /// Hold the proposal-write lock on another thread (a lifecycle writer
+    /// between its preflight read and its write), attempt a reconcile from
+    /// this thread, then run `then` on the holder, still under the lock.
+    fn reconcile_while_a_writer_holds_the_proposal_lock(
+        state: &AppState,
+        iri: &str,
+        then: impl FnOnce() + Send,
+    ) {
+        let before = sync_files(&state.data_dir);
+        std::thread::scope(|scope| {
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let holder = scope.spawn(move || {
+                let _guard = state.lock_proposal_writes().unwrap();
+                assert_eq!(statuses(state, iri), ["accepted"], "preflight read");
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                then();
+            });
+            held_rx.recv().unwrap();
+            // Another writer's write-through reaches the reconcile.
+            state.note_project_write();
+            assert_eq!(statuses(state, iri), ["accepted"], "the reconcile deferred");
+            assert_eq!(
+                sync_files(&state.data_dir),
+                before,
+                "deferred: kg.nq/base/stamp untouched"
+            );
+            go_tx.send(()).unwrap();
+            holder.join().unwrap();
+        });
+    }
+
+    /// The review's interleaving, against the real AppState wiring: a
+    /// retraction read `accepted` under the proposal lock; the reconcile of
+    /// the pulled `superseded` is attempted; the retraction commits
+    /// `deprecated` from its stale read and writes through from inside its
+    /// section (as `proposals.rs` does — the gate is held by its own thread).
+    /// The reconcile must not have committed in between: the record ends with
+    /// exactly one status and the now-conflicting pull is refused untouched.
+    #[test]
+    fn a_reconcile_never_lands_inside_a_proposal_locked_read_then_write() {
+        let (state, iri, accepted) = pulled_supersession("reconcile-gate-race");
+        let before = sync_files(&state.data_dir);
+        reconcile_while_a_writer_holds_the_proposal_lock(&state, &iri, || {
+            let mut txn = state.store.start_transaction().unwrap();
+            txn.remove(accepted.as_ref());
+            txn.insert(with_status(&accepted, "deprecated").as_ref());
+            txn.commit().unwrap();
+            state.note_project_write();
+        });
+        assert_eq!(
+            statuses(&state, &iri),
+            ["deprecated"],
+            "one status, not two"
+        );
+
+        // Released: the next write-through retries, sees base `accepted` /
+        // ours `deprecated` / theirs `superseded`, and refuses.
+        state.note_project_write();
+        assert_eq!(statuses(&state, &iri), ["deprecated"]);
+        assert_eq!(sync_files(&state.data_dir), before, "refused: untouched");
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    // ---- the runtime reconcile applies the merge driver's SHACL check ----
+
+    const ENTITY: &str = "urn:test:fn";
+    const GLUE: &str = "urn:test:role/glue";
+    const BOUNDARY: &str = "urn:test:role/boundary";
+
+    fn project_quad(subject: &str, predicate: &str, object: impl Into<Term>) -> Quad {
+        Quad::new(
+            NamedNode::new_unchecked(subject),
+            NamedNode::new_unchecked(predicate),
+            object,
+            NamedNode::new_unchecked(PROJECT_KG_GRAPH_IRI),
+        )
+    }
+
+    fn plays(role: &str) -> Quad {
+        project_quad(
+            ENTITY,
+            &format!("{CODE}playsRole"),
+            NamedNode::new_unchecked(role),
+        )
+    }
+
+    /// A minimally conforming CodeEntity with no role, two CodeRoles and
+    /// `local` in the store, exported; then a `git pull` adds `pulled` on disk.
+    fn pulled_code_change(name: &str, local: &[Quad], pulled: &[Quad]) -> AppState {
+        let state = bootstrap_test_state(name);
+        let typed = |s: &str, class: &str| {
+            project_quad(
+                s,
+                moose::RDF_TYPE,
+                NamedNode::new_unchecked(format!("{CODE}{class}")),
+            )
+        };
+        let string = Literal::new_simple_literal;
+        let base = [
+            typed(ENTITY, "CodeEntity"),
+            project_quad(ENTITY, moose::RDFS_LABEL, string("entity fn")),
+            project_quad(
+                ENTITY,
+                &format!("{CODE}hasSubstrateSymbol"),
+                string("scip . fn()."),
+            ),
+            project_quad(ENTITY, &format!("{CODE}hasEntityKind"), string("Function")),
+            typed(GLUE, "CodeRole"),
+            typed(BOUNDARY, "CodeRole"),
+        ];
+        for quad in base.iter().chain(local) {
+            state.store.insert(quad).unwrap();
+        }
+        state.note_project_write();
+        let kg = crate::canonical::canonical_path(&state.data_dir);
+        let mut theirs =
+            crate::graph_import::parse_canonical(&std::fs::read_to_string(&kg).unwrap()).unwrap();
+        theirs.extend_from_slice(pulled);
+        std::fs::write(&kg, crate::export::canonical_nquads(theirs).unwrap()).unwrap();
+        state
+    }
+
+    /// The review's scenario: the pull recategorizes the entity to `boundary`
+    /// while this (stale) server recategorizes it to `glue`. Each side conforms
+    /// and the structural merge is clean, but publishing both roles would
+    /// break the code shapes' `sh:maxCount 1`: the reconcile is refused, with
+    /// kg.nq, base and stamp untouched and the store unchanged by it.
+    #[test]
+    fn a_reconcile_that_would_introduce_a_shacl_violation_is_refused() {
+        let state = pulled_code_change("reconcile-shacl-refused", &[], &[plays(BOUNDARY)]);
+        let before = sync_files(&state.data_dir);
+
+        state.store.insert(&plays(GLUE)).unwrap();
+        let store_before = crate::export::export_canonical_project(&state.store)
+            .unwrap()
+            .text;
+        state.note_project_write();
+
+        assert_eq!(
+            sync_files(&state.data_dir),
+            before,
+            "kg.nq/base/stamp untouched"
+        );
+        assert_eq!(
+            crate::export::export_canonical_project(&state.store)
+                .unwrap()
+                .text,
+            store_before,
+            "the store is unchanged: the capture stands, the pull is not applied"
+        );
+        assert!(!state.store.contains(&plays(BOUNDARY)).unwrap());
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    /// A violation the local side already had is not one the merge introduced:
+    /// a conforming pull of an unrelated change still lands.
+    #[test]
+    fn a_pre_existing_violation_does_not_block_a_reconcile() {
+        let label = project_quad(
+            "urn:test:other",
+            moose::RDFS_LABEL,
+            Literal::new_simple_literal("pulled"),
+        );
+        let state = pulled_code_change(
+            "reconcile-shacl-pre-existing",
+            &[plays(GLUE), plays(BOUNDARY)],
+            std::slice::from_ref(&label),
+        );
+        state.note_project_write();
+
+        assert!(state.store.contains(&label).unwrap(), "the pull landed");
+        assert!(state.store.contains(&plays(GLUE)).unwrap());
+        assert!(state.store.contains(&plays(BOUNDARY)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(crate::canonical::canonical_path(&state.data_dir)).unwrap(),
+            crate::export::export_canonical_project(&state.store)
+                .unwrap()
+                .text,
+            "kg.nq is the export of the reconciled store"
+        );
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    /// Once the proposal lock is released, the deferred reconcile lands.
+    #[test]
+    fn a_deferred_reconcile_lands_once_the_proposal_lock_is_released() {
+        let (state, iri, _) = pulled_supersession("reconcile-gate-release");
+        reconcile_while_a_writer_holds_the_proposal_lock(&state, &iri, || {});
+        let generation = state.project_write_generation();
+
+        state.note_project_write();
+        assert_eq!(statuses(&state, &iri), ["superseded"]);
+        assert_eq!(
+            state.project_write_generation(),
+            generation + 2,
+            "the write and the reconcile hook each bump the generation"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::canonical::canonical_path(&state.data_dir)).unwrap(),
+            crate::export::export_canonical_project(&state.store)
+                .unwrap()
+                .text,
+            "kg.nq is the export of the reconciled store"
+        );
+        let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 }

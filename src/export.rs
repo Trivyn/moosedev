@@ -152,13 +152,24 @@ pub(crate) fn export_canonical(store: &Store, data_graph_iri: &str) -> anyhow::R
         );
     }
 
-    quads.sort_by_cached_key(canonical_quad_key);
-    let text = serialize_quads(&quads, ExportFormat::NQuads)?;
+    let quad_count = quads.len();
+    let text = canonical_nquads(quads)?;
     Ok(GraphDump {
         text,
-        quad_count: quads.len(),
+        quad_count,
         graphs: vec![data_graph_iri.to_string()],
     })
+}
+
+/// Canonical N-Quads text for a set of quads: deduplicated, sorted by `canonical_quad_key`,
+/// serialized exactly as `export_canonical` does. The single serializer for kg.nq bytes.
+pub fn canonical_nquads(quads: impl IntoIterator<Item = Quad>) -> anyhow::Result<String> {
+    let by_key: std::collections::BTreeMap<_, _> = quads
+        .into_iter()
+        .map(|q| (canonical_quad_key(&q), q))
+        .collect();
+    let sorted: Vec<Quad> = by_key.into_values().collect();
+    serialize_quads(&sorted, ExportFormat::NQuads)
 }
 
 fn graph_quads(store: &Store, graph_iri: &str) -> anyhow::Result<Vec<Quad>> {
@@ -227,6 +238,32 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use oxigraph::model::Literal;
+
+    fn project_quad(n: usize) -> Quad {
+        Quad::new(
+            NamedNode::new_unchecked(format!("urn:test:rec{n}")),
+            NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
+            Literal::new_simple_literal(format!("rec{n}")),
+            NamedNode::new_unchecked(PROJECT_KG_GRAPH_IRI),
+        )
+    }
+
+    #[test]
+    fn canonical_nquads_matches_export_and_is_order_independent() -> anyhow::Result<()> {
+        let store = Store::new()?;
+        let quads: Vec<Quad> = (0..5).map(project_quad).collect();
+        for q in &quads {
+            store.insert(q)?;
+        }
+        let exported = export_canonical_project(&store)?.text;
+
+        assert_eq!(canonical_nquads(quads.clone())?, exported);
+
+        let mut shuffled: Vec<Quad> = quads.iter().rev().cloned().collect();
+        shuffled.extend(quads.iter().take(2).cloned());
+        assert_eq!(canonical_nquads(shuffled)?, exported);
+        Ok(())
+    }
 
     /// The committed canonical dump must carry only asserted knowledge: after
     /// GROWL materializes an inferred inverse edge into the data graph, the

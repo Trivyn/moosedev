@@ -78,6 +78,16 @@ enum Mode {
     Resolve(ResolveArgs),
     /// Print the resolved `skills/` dir + the agent workflow docs it holds.
     Skills,
+    /// Git merge driver for `.moosedev/kg.nq` (`merge-kg %O %A %B %P`).
+    MergeKg(MergeKgArgs),
+}
+
+struct MergeKgArgs {
+    base: PathBuf,
+    ours: PathBuf,
+    theirs: PathBuf,
+    /// Git's `%P`, for messages only.
+    path: Option<String>,
 }
 
 struct ExportArgs {
@@ -143,6 +153,10 @@ USAGE:
     moosedev resolve FILE LINE:COL
                               Resolve a source position to a code entity (debug)
     moosedev skills           List the shipped agent workflow docs (bootstrap, …)
+    moosedev merge-kg BASE OURS THEIRS [PATH]
+                              Git merge driver for .moosedev/kg.nq: three-way
+                              quad merge into OURS; exit 0 clean, 1 conflict
+                              (driver = moosedev merge-kg %O %A %B %P)
     moosedev --version        Print the version (matches the /api/v1/health version)
     moosedev --help           Show this help
 
@@ -216,6 +230,7 @@ fn parse_mode(args: &[String]) -> anyhow::Result<Mode> {
         Some("classify") => parse_classify(iter).map(|apply| Mode::Classify { apply }),
         Some("resolve") => parse_resolve(iter).map(Mode::Resolve),
         Some("skills") => Ok(Mode::Skills),
+        Some("merge-kg") => parse_merge_kg(iter).map(Mode::MergeKg),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             std::process::exit(0);
@@ -227,7 +242,7 @@ fn parse_mode(args: &[String]) -> anyhow::Result<Mode> {
             std::process::exit(0);
         }
         Some(other) => anyhow::bail!(
-            "unknown argument {other:?} — expected export, import, init, bootstrap, index, mint, resolve, skills, lsp, --serve, --connect, --status, ui, --version, --help, or no arguments (stdio)"
+            "unknown argument {other:?} — expected export, import, init, bootstrap, index, mint, resolve, skills, merge-kg, lsp, --serve, --connect, --status, ui, --version, --help, or no arguments (stdio)"
         ),
     }
 }
@@ -356,6 +371,29 @@ fn parse_import<'a>(iter: impl Iterator<Item = &'a String>) -> anyhow::Result<Im
         format,
         scope,
         mode,
+    })
+}
+
+/// Parse `merge-kg`'s positionals: BASE OURS THEIRS, then git's optional `%P`.
+fn parse_merge_kg<'a>(iter: impl Iterator<Item = &'a String>) -> anyhow::Result<MergeKgArgs> {
+    let args: Vec<&String> = iter.collect();
+    let [base, ours, theirs, rest @ ..] = args.as_slice() else {
+        anyhow::bail!(
+            "merge-kg requires BASE OURS THEIRS [PATH] (git: merge-kg %O %A %B %P); got {} argument(s)",
+            args.len()
+        );
+    };
+    if rest.len() > 1 {
+        anyhow::bail!(
+            "merge-kg accepts at most 4 arguments; unexpected {:?}",
+            rest[1]
+        );
+    }
+    Ok(MergeKgArgs {
+        base: PathBuf::from(base.as_str()),
+        ours: PathBuf::from(ours.as_str()),
+        theirs: PathBuf::from(theirs.as_str()),
+        path: rest.first().map(|p| p.to_string()),
     })
 }
 
@@ -786,7 +824,30 @@ fn load_repo_dotenv() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The merge driver runs before any global startup work. Git runs it mid-merge, and a
+    // startup error here (a malformed `.env`) would exit non-zero with `%A` still plain
+    // ours — the fail-open the driver exists to prevent. It reads no `.env`, opens no store
+    // or data dir, and reports on stderr itself; MOOSEDEV_ONTOLOGY_DIR from the real
+    // environment still applies. Only this mode parses early: every other mode's parsing
+    // reads env-derived defaults (bootstrap's ontology/skills dirs) and must follow `.env`.
+    if args.first().map(String::as_str) == Some("merge-kg") {
+        let Mode::MergeKg(args) = parse_mode(&args)? else {
+            unreachable!("parse_mode maps `merge-kg` to Mode::MergeKg");
+        };
+        let outcome = moosedev::merge_driver::run(
+            &args.base,
+            &args.ours,
+            &args.theirs,
+            args.path.as_deref(),
+            &ontology_dir(),
+            &mut std::io::stderr(),
+        );
+        std::process::exit(outcome.exit_code());
+    }
+
     load_repo_dotenv()?;
+    let mode = parse_mode(&args)?;
 
     // Logs MUST go to stderr — stdout carries the MCP JSON-RPC framing.
     tracing_subscriber::fmt()
@@ -808,9 +869,6 @@ async fn main() -> anyhow::Result<()> {
     if let Some(dir) = model_root_dir() {
         std::env::set_var("MOOSE_MODEL_DIR", dir);
     }
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = parse_mode(&args)?;
 
     // Runtime data lives in a per-repo, gitignored `.moosedev/` dir by convention
     // (mirrored by .mcp.json, .codex/config.toml, start-moosedev.sh, and the README).
@@ -852,6 +910,7 @@ async fn main() -> anyhow::Result<()> {
             runtime::invalidate_http_addr(&data_dir);
             let state = runtime::build_state(&data_dir, &ontology_dir()).await?;
             warn_if_unminted(&state);
+            warn_if_merge_driver_unregistered(&data_dir);
             // Save-triggered background reindex: daemon-global, one scheduler
             // shared by every LSP session; index.lock remains the cross-process
             // guard against hook/manual runs.
@@ -926,8 +985,11 @@ async fn main() -> anyhow::Result<()> {
         Mode::Classify { apply } => classify_mode(&data_dir, apply).await,
         Mode::Resolve(args) => resolve_mode(&data_dir, args),
         Mode::Skills => skills_mode(),
+        Mode::MergeKg(_) => unreachable!("merge-kg is dispatched before startup"),
         Mode::Stdio => {
             let server = runtime::build_server(&data_dir, &ontology_dir()).await?;
+            // stderr: stdout is the JSON-RPC channel.
+            warn_if_merge_driver_unregistered(&data_dir);
             runtime::serve_stdio(server).await
         }
     }
@@ -959,6 +1021,22 @@ fn warn_if_unminted(state: &graph::AppState) {
         // Never fatal: this is a diagnostic, and a store whose code vocabulary
         // has not been loaded yet is not a startup failure.
         Err(e) => tracing::debug!("skipped the CodeEntity coverage check: {e}"),
+    }
+}
+
+/// A committed `.gitattributes` line without a registered driver makes git fall
+/// back to a line merge of kg.nq without a word. Two cheap git calls; any
+/// failure (no git, not a repo, data dir outside the root) skips silently.
+fn warn_if_merge_driver_unregistered(data_dir: &Path) {
+    let root = project_root();
+    let Some(kg) = init::kg_rel_path(&root, data_dir) else {
+        return;
+    };
+    if init::merge_driver_status(&root, &kg) == init::MergeDriverStatus::Unregistered {
+        tracing::warn!(
+            "{kg} is set to merge with the moosedev-kg git driver, but this clone has not registered it, \
+             so git will fall back to a line merge of kg.nq. Run `moosedev init` in this clone to register the driver."
+        );
     }
 }
 
@@ -1795,7 +1873,7 @@ fn print_init_report(opts: &init::InitOptions, report: &init::InitReport, path_n
         "  2. Seed project memory: run MOOSEDev's bootstrap skill (skills/bootstrap-existing-codebase.md)."
     );
     println!(
-        "  3. Commit {}/kg.nq to version your project's memory with the code.",
+        "  3. Commit {}/kg.nq and .gitattributes to version your project's memory with the code.",
         opts.data_dir.trim_end_matches('/')
     );
 }
@@ -1864,6 +1942,25 @@ mod tests {
     fn parse_lsp_accepts_no_args() {
         assert!(matches!(parse_mode(&argv(&["lsp"])).unwrap(), Mode::Lsp));
         assert!(parse_mode(&argv(&["lsp", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parse_merge_kg_takes_three_paths_and_an_optional_pathname() {
+        let Mode::MergeKg(args) = parse_mode(&argv(&["merge-kg", "O", "A", "B"])).unwrap() else {
+            panic!("expected merge-kg");
+        };
+        assert_eq!(
+            (args.base, args.ours, args.theirs, args.path),
+            ("O".into(), "A".into(), "B".into(), None)
+        );
+        let Mode::MergeKg(args) =
+            parse_mode(&argv(&["merge-kg", "O", "A", "B", ".moosedev/kg.nq"])).unwrap()
+        else {
+            panic!("expected merge-kg");
+        };
+        assert_eq!(args.path.as_deref(), Some(".moosedev/kg.nq"));
+        assert!(parse_mode(&argv(&["merge-kg", "O", "A"])).is_err());
+        assert!(parse_mode(&argv(&["merge-kg", "O", "A", "B", "P", "extra"])).is_err());
     }
 
     #[test]
@@ -2008,6 +2105,33 @@ mod tests {
         std::env::remove_var(missing_key);
         std::env::remove_var(existing_key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `bootstrap` resolves its ontology dir at parse time, so `parse_mode` must run
+    /// AFTER `.env` loading (as in `main`) for a `.env`-only override to apply.
+    #[test]
+    fn bootstrap_parse_sees_ontology_dir_from_dotenv() {
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let dir =
+            std::env::temp_dir().join(format!("moosedev-bootstrap-dotenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dotenv = dir.join(".env");
+        std::fs::write(&dotenv, "MOOSEDEV_ONTOLOGY_DIR=/from/dotenv/onto\n").unwrap();
+        let saved = std::env::var("MOOSEDEV_ONTOLOGY_DIR").ok();
+        std::env::remove_var("MOOSEDEV_ONTOLOGY_DIR");
+
+        assert!(load_dotenv_file(&dotenv).unwrap());
+        let mode = parse_mode(&argv(&["bootstrap", "--temporal"])).unwrap();
+        match saved {
+            Some(v) => std::env::set_var("MOOSEDEV_ONTOLOGY_DIR", v),
+            None => std::env::remove_var("MOOSEDEV_ONTOLOGY_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let Mode::Bootstrap(args) = mode else {
+            panic!("expected bootstrap");
+        };
+        assert_eq!(args.ontology_dir, PathBuf::from("/from/dotenv/onto"));
     }
 
     /// Fresh, empty scratch directory for one test (unique per test AND per

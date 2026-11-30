@@ -76,12 +76,14 @@ capture decisions as you work.
 ## 5. Commit the memory
 
 ```sh
-git add .moosedev/kg.nq .mcp.json .gitignore CLAUDE.md
+git add .moosedev/kg.nq .gitattributes .mcp.json .gitignore CLAUDE.md
 git commit -m "Add MOOSEDev project memory"
 ```
 
 `.moosedev/kg.nq` is the committed source of truth — canonical, sorted N-Quads
-that diff and merge cleanly. A teammate who clones the repo and boots MOOSEDev
+that diff cleanly and merge at the quad level through a git merge driver
+that `moosedev init` registers (commit `.gitattributes`; each clone runs
+`moosedev init` once). A teammate who clones the repo and boots MOOSEDev
 gets the project's accumulated memory hydrated automatically.
 
 ## 6. Enable the code layer + editors

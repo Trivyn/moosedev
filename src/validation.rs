@@ -11,7 +11,8 @@ use oxigraph::model::{GraphNameRef, NamedNodeRef, NamedOrBlankNode, Term, TermRe
 
 use crate::graph::{AppState, PROJECT_KG_GRAPH_IRI};
 use crate::ontology::{
-    ARCH_DOMAIN_GRAPH_IRI, ARCH_SHAPES_GRAPH_IRI, SE_DOMAIN_GRAPH_IRI, SE_SHAPES_GRAPH_IRI,
+    ARCH_DOMAIN_GRAPH_IRI, ARCH_SHAPES_GRAPH_IRI, CODE_DOMAIN_GRAPH_IRI, CODE_SHAPES_GRAPH_IRI,
+    SE_DOMAIN_GRAPH_IRI, SE_SHAPES_GRAPH_IRI,
 };
 
 const SH_NODE_SHAPE: &str = "http://www.w3.org/ns/shacl#NodeShape";
@@ -104,17 +105,53 @@ impl ValidationReport {
 
 /// Run SNARL over the project graph plus the loaded ontology T-boxes.
 pub(crate) fn run_project_shacl(state: &AppState) -> anyhow::Result<ShaclReport> {
+    run_project_shacl_on(&state.store)
+}
+
+/// [`run_project_shacl`] over a bare store (project quads + loaded ontologies).
+pub fn run_project_shacl_on(store: &oxigraph::store::Store) -> anyhow::Result<ShaclReport> {
+    run_shacl_on(
+        store,
+        &[SE_DOMAIN_GRAPH_IRI, ARCH_DOMAIN_GRAPH_IRI],
+        &[SE_SHAPES_GRAPH_IRI, ARCH_SHAPES_GRAPH_IRI],
+    )
+}
+
+/// [`run_project_shacl_on`] plus the code ontology and its shapes, for kg.nq merges only
+/// ([`crate::merge_shacl`]: the `merge-kg` driver and the server's runtime reconcile).
+///
+/// The two differ on purpose. A merge must not introduce a violation of ANY loaded shape,
+/// and the code shapes hold the only `sh:maxCount 1` rules (`playsRole`, `hasCriticality`,
+/// `hasEntityKind`, ... on `CodeEntity`), which two sides can each satisfy while their
+/// union breaks them. `validate_against_architecture` / [`validate_project`] keep the SE +
+/// architecture scope: widening what they report is a separate, user-visible change.
+pub fn run_merge_shacl_on(store: &oxigraph::store::Store) -> anyhow::Result<ShaclReport> {
+    run_shacl_on(
+        store,
+        &[
+            SE_DOMAIN_GRAPH_IRI,
+            ARCH_DOMAIN_GRAPH_IRI,
+            CODE_DOMAIN_GRAPH_IRI,
+        ],
+        &[
+            SE_SHAPES_GRAPH_IRI,
+            ARCH_SHAPES_GRAPH_IRI,
+            CODE_SHAPES_GRAPH_IRI,
+        ],
+    )
+}
+
+fn run_shacl_on(
+    store: &oxigraph::store::Store,
+    domain_graphs: &[&str],
+    shape_graphs: &[&str],
+) -> anyhow::Result<ShaclReport> {
+    let owned = |graphs: &[&str]| graphs.iter().map(|g| g.to_string()).collect::<Vec<_>>();
     moose::shacl::validate_graphs(
-        &state.store,
+        store,
         &[PROJECT_KG_GRAPH_IRI.to_string()],
-        &[
-            SE_DOMAIN_GRAPH_IRI.to_string(),
-            ARCH_DOMAIN_GRAPH_IRI.to_string(),
-        ],
-        &[
-            SE_SHAPES_GRAPH_IRI.to_string(),
-            ARCH_SHAPES_GRAPH_IRI.to_string(),
-        ],
+        &owned(domain_graphs),
+        &owned(shape_graphs),
     )
     .map_err(|e| anyhow::anyhow!("SHACL validation failed: {e}"))
 }
