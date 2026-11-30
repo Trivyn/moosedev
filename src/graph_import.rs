@@ -125,6 +125,19 @@ pub fn import_graph(
     }
 }
 
+/// Parse canonical kg.nq text into project-graph quads. Empty or whitespace-only text is
+/// Ok(empty) (git passes an empty base file when there is no common ancestor). Every quad
+/// must be in the project graph (`ExportScope::Project` rules); anything else is an error.
+/// Unparseable text (e.g. merge-conflict markers) is an error.
+pub fn parse_canonical(text: &str) -> anyhow::Result<Vec<Quad>> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let quads = parse_quads(ExportScope::Project, ImportFormat::NQuads, text)?;
+    validate_import_graphs(ExportScope::Project, ImportFormat::NQuads, &quads)?;
+    Ok(deduplicate_quads(quads).0)
+}
+
 fn parse_quads(scope: ExportScope, format: ImportFormat, text: &str) -> anyhow::Result<Vec<Quad>> {
     if !format.is_dataset() && scope == ExportScope::All {
         anyhow::bail!(
@@ -314,4 +327,39 @@ fn graph_iris(scope: ExportScope) -> Vec<String> {
 
 fn canonical_quad_key(quad: &Quad) -> String {
     quad.to_string()
+}
+
+#[cfg(test)]
+mod parse_canonical_tests {
+    use super::*;
+
+    fn line(graph: Option<&str>) -> String {
+        let g = graph.map(|g| format!(" <{g}>")).unwrap_or_default();
+        format!("<urn:test:a> <urn:test:p> \"x\"{g} .\n")
+    }
+
+    #[test]
+    fn empty_and_whitespace_are_empty() {
+        assert!(parse_canonical("").unwrap().is_empty());
+        assert!(parse_canonical(" \n\t\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_line_round_trips_and_dedups() {
+        let text = line(Some(PROJECT_KG_GRAPH_IRI));
+        let quads = parse_canonical(&format!("{text}{text}")).unwrap();
+        assert_eq!(quads.len(), 1);
+        assert_eq!(crate::export::canonical_nquads(quads).unwrap(), text);
+    }
+
+    #[test]
+    fn non_project_graphs_and_conflict_markers_are_errors() {
+        assert!(parse_canonical(&line(Some(PROVENANCE_GRAPH_IRI))).is_err());
+        assert!(parse_canonical(&line(None)).is_err());
+        let conflict = format!(
+            "<<<<<<< ours\n{}=======\n>>>>>>> theirs\n",
+            line(Some(PROJECT_KG_GRAPH_IRI))
+        );
+        assert!(parse_canonical(&conflict).is_err());
+    }
 }

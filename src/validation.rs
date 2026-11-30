@@ -104,8 +104,13 @@ impl ValidationReport {
 
 /// Run SNARL over the project graph plus the loaded ontology T-boxes.
 pub(crate) fn run_project_shacl(state: &AppState) -> anyhow::Result<ShaclReport> {
+    run_project_shacl_on(&state.store)
+}
+
+/// [`run_project_shacl`] over a bare store (project quads + loaded ontologies).
+pub fn run_project_shacl_on(store: &oxigraph::store::Store) -> anyhow::Result<ShaclReport> {
     moose::shacl::validate_graphs(
-        &state.store,
+        store,
         &[PROJECT_KG_GRAPH_IRI.to_string()],
         &[
             SE_DOMAIN_GRAPH_IRI.to_string(),

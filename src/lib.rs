@@ -16,6 +16,7 @@ pub mod export;
 pub mod graph;
 pub mod graph_import;
 pub mod init;
+pub mod kg_merge;
 pub mod lessons;
 pub mod llm;
 pub mod lsp;
