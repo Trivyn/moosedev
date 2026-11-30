@@ -211,6 +211,8 @@ pub fn init_project(opts: &InitOptions) -> anyhow::Result<InitReport> {
     }
     check_data_dir_agreement(opts, &mut report)?;
     offer_reindex_hooks(opts, &mut report)?;
+    write_gitattributes(opts, &mut report)?;
+    register_merge_driver(opts, &mut report);
 
     Ok(report)
 }
@@ -1094,6 +1096,168 @@ fn write_gitignore(
     Ok(())
 }
 
+/// Name of the git merge driver (`merge=<name>` in `.gitattributes`, `[merge "<name>"]`
+/// in git config).
+const MERGE_DRIVER: &str = "moosedev-kg";
+const MERGE_DRIVER_NAME: &str = "moosedev kg.nq quad-level merge";
+
+/// The kg.nq path relative to `root`, with `/` separators, given the data dir as
+/// configured (relative to `root`, or absolute). `None` when it lies outside `root`.
+pub fn kg_rel_path(root: &Path, data_dir: &Path) -> Option<String> {
+    let rel: PathBuf = if data_dir.is_absolute() {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        dir.strip_prefix(&root).ok()?.to_path_buf()
+    } else {
+        data_dir.to_path_buf()
+    };
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(p) => parts.push(p.to_str()?.to_string()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    parts.push("kg.nq".to_string());
+    Some(parts.join("/"))
+}
+
+/// Run git in `dir`; `Some(stdout)` on success, `None` when git is missing or fails.
+/// The one place `init` spawns git.
+fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Append `/<kg path> merge=moosedev-kg` to `.gitattributes` iff missing (idempotent).
+/// The committed half of the merge driver; see [`register_merge_driver`].
+fn write_gitattributes(opts: &InitOptions, report: &mut InitReport) -> anyhow::Result<()> {
+    let Some(kg) = kg_rel_path(&opts.target_dir, Path::new(&opts.data_dir)) else {
+        report.notes.push(format!(
+            "data dir {:?} is outside the project — add your own `<path>/kg.nq merge={MERGE_DRIVER}` line to .gitattributes",
+            opts.data_dir
+        ));
+        return Ok(());
+    };
+    let line = format!("/{kg} merge={MERGE_DRIVER}");
+    let path = opts.target_dir.join(".gitattributes");
+    let existed = path.exists();
+    let mut out = std::fs::read_to_string(&path).unwrap_or_default();
+    if out.lines().any(|l| l.trim() == line) {
+        report.entries.push(Entry::new(path, Outcome::Skipped));
+        return Ok(());
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&line);
+    out.push('\n');
+    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+    report.entries.push(Entry::new(
+        path,
+        if existed {
+            Outcome::Merged
+        } else {
+            Outcome::Created
+        },
+    ));
+    Ok(())
+}
+
+/// Quote `command` for git's `sh -c` driver execution when it needs it.
+fn shell_quote(command: &str) -> String {
+    let plain = !command.is_empty()
+        && command
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c));
+    if plain {
+        command.to_string()
+    } else {
+        format!("'{}'", command.replace('\'', "'\\''"))
+    }
+}
+
+/// Register the driver in this clone's git config (git never reads driver commands
+/// from the repository, so this half cannot be committed). Never fails `init`:
+/// no git / not a repo / a failed `git config` becomes a note or action.
+fn register_merge_driver(opts: &InitOptions, report: &mut InitReport) {
+    if git_output(&opts.target_dir, &["rev-parse", "--git-dir"]).is_none() {
+        report.notes.push(
+            "not a git work tree (or git is unavailable); the kg.nq merge driver was not registered — run `moosedev init` again inside a clone"
+                .to_string(),
+        );
+        return;
+    }
+    let driver = format!("{} merge-kg %O %A %B %P", shell_quote(&opts.command));
+    let mut registered = true;
+    for (suffix, value) in [("name", MERGE_DRIVER_NAME), ("driver", driver.as_str())] {
+        let key = format!("merge.{MERGE_DRIVER}.{suffix}");
+        let current = git_output(&opts.target_dir, &["config", "--local", "--get", &key]);
+        let outcome = match current.as_deref() {
+            Some(v) if v == value => Outcome::Skipped,
+            Some(_) => Outcome::Merged,
+            None => Outcome::Created,
+        };
+        if outcome != Outcome::Skipped
+            && git_output(&opts.target_dir, &["config", "--local", &key, value]).is_none()
+        {
+            registered = false;
+            report.actions.push(format!(
+                "could not set git config {key}; kg.nq will merge as plain text until you run: git config {key} '{value}'"
+            ));
+            continue;
+        }
+        report.entries.push(Entry::new(
+            opts.target_dir
+                .join(format!(".git/config [merge.{MERGE_DRIVER}.{suffix}]")),
+            outcome,
+        ));
+    }
+    if registered {
+        report.notes.push(
+            "kg.nq merges at the quad level in this clone; teammates run `moosedev init` once per clone"
+                .to_string(),
+        );
+    }
+}
+
+/// Whether kg.nq merges through the moosedev driver in a repo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeDriverStatus {
+    NotARepo,
+    /// `.gitattributes` does not route kg.nq to the driver.
+    AttributeAbsent,
+    Registered,
+    /// The attribute is committed but this clone has no driver registered, so git
+    /// silently falls back to a text merge.
+    Unregistered,
+}
+
+/// Two cheap git calls: does `kg_rel_path` carry `merge=moosedev-kg`, and is the
+/// driver registered (local or global config)?
+pub fn merge_driver_status(repo: &Path, kg_rel_path: &str) -> MergeDriverStatus {
+    if git_output(repo, &["rev-parse", "--git-dir"]).is_none() {
+        return MergeDriverStatus::NotARepo;
+    }
+    let attr = git_output(repo, &["check-attr", "merge", "--", kg_rel_path]).unwrap_or_default();
+    if attr.rsplit(": ").next() != Some(MERGE_DRIVER) {
+        return MergeDriverStatus::AttributeAbsent;
+    }
+    let key = format!("merge.{MERGE_DRIVER}.driver");
+    match git_output(repo, &["config", "--get", &key]) {
+        Some(v) if !v.is_empty() => MergeDriverStatus::Registered,
+        _ => MergeDriverStatus::Unregistered,
+    }
+}
+
 /// The managed project-memory block (markers inclusive) sliced from the embedded
 /// template — this is what gets appended to an existing CLAUDE.md.
 fn memory_block() -> &'static str {
@@ -1399,6 +1563,95 @@ mod tests {
             .iter()
             .find(|e| e.path.ends_with(name))
             .map(|e| &e.outcome)
+    }
+
+    #[test]
+    fn gitattributes_created_then_idempotent() {
+        let target = temp_project("gitattr-fresh");
+        let r1 = init_project(&opts(&target)).unwrap();
+        assert_eq!(outcome_for(&r1, ".gitattributes"), Some(&Outcome::Created));
+        let r2 = init_project(&opts(&target)).unwrap();
+        assert_eq!(outcome_for(&r2, ".gitattributes"), Some(&Outcome::Skipped));
+        let body = std::fs::read_to_string(target.join(".gitattributes")).unwrap();
+        assert_eq!(body, "/.moosedev/kg.nq merge=moosedev-kg\n");
+    }
+
+    #[test]
+    fn gitattributes_appends_to_existing_lines() {
+        let target = temp_project("gitattr-append");
+        std::fs::write(target.join(".gitattributes"), "*.png binary").unwrap();
+        let report = init_project(&opts(&target)).unwrap();
+        assert_eq!(
+            outcome_for(&report, ".gitattributes"),
+            Some(&Outcome::Merged)
+        );
+        let body = std::fs::read_to_string(target.join(".gitattributes")).unwrap();
+        assert_eq!(body, "*.png binary\n/.moosedev/kg.nq merge=moosedev-kg\n");
+    }
+
+    #[test]
+    fn gitattributes_follows_a_custom_data_dir() {
+        let target = temp_project("gitattr-custom");
+        let mut o = opts(&target);
+        o.data_dir = "./mem/graph".to_string();
+        init_project(&o).unwrap();
+        let body = std::fs::read_to_string(target.join(".gitattributes")).unwrap();
+        assert_eq!(body, "/mem/graph/kg.nq merge=moosedev-kg\n");
+    }
+
+    #[test]
+    fn gitattributes_skipped_with_note_for_external_data_dir() {
+        let target = temp_project("gitattr-outside");
+        let outside = temp_project("gitattr-outside-data");
+        let mut o = opts(&target);
+        o.data_dir = outside.to_string_lossy().into_owned();
+        let report = init_project(&o).unwrap();
+        assert!(!target.join(".gitattributes").exists());
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("outside the project")));
+    }
+
+    #[test]
+    fn non_git_target_notes_and_skips_driver_registration() {
+        let target = temp_project("nogit");
+        let report = init_project(&opts(&target)).unwrap();
+        assert!(report
+            .entries
+            .iter()
+            .all(|e| !e.path.to_string_lossy().contains(".git/config")));
+        assert!(report
+            .notes
+            .iter()
+            .any(|n| n.contains("merge driver was not registered")));
+        assert_eq!(
+            merge_driver_status(&target, ".moosedev/kg.nq"),
+            MergeDriverStatus::NotARepo
+        );
+    }
+
+    #[test]
+    fn shell_quote_only_when_needed() {
+        assert_eq!(shell_quote("moosedev"), "moosedev");
+        assert_eq!(shell_quote("/opt/bin/moosedev"), "/opt/bin/moosedev");
+        assert_eq!(shell_quote("/My Apps/moosedev"), "'/My Apps/moosedev'");
+        assert_eq!(shell_quote("/a'b"), "'/a'\\''b'");
+    }
+
+    #[test]
+    fn kg_rel_path_cases() {
+        let root = Path::new("/nonexistent-root");
+        assert_eq!(
+            kg_rel_path(root, Path::new(".moosedev")).as_deref(),
+            Some(".moosedev/kg.nq")
+        );
+        assert_eq!(kg_rel_path(root, Path::new("../x")), None);
+        assert_eq!(
+            kg_rel_path(root, Path::new("/nonexistent-root/a/b")).as_deref(),
+            Some("a/b/kg.nq")
+        );
+        assert_eq!(kg_rel_path(root, Path::new("/elsewhere")), None);
     }
 
     #[test]

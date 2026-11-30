@@ -907,6 +907,7 @@ async fn main() -> anyhow::Result<()> {
             runtime::invalidate_http_addr(&data_dir);
             let state = runtime::build_state(&data_dir, &ontology_dir()).await?;
             warn_if_unminted(&state);
+            warn_if_merge_driver_unregistered(&data_dir);
             // Save-triggered background reindex: daemon-global, one scheduler
             // shared by every LSP session; index.lock remains the cross-process
             // guard against hook/manual runs.
@@ -1015,6 +1016,22 @@ fn warn_if_unminted(state: &graph::AppState) {
         // Never fatal: this is a diagnostic, and a store whose code vocabulary
         // has not been loaded yet is not a startup failure.
         Err(e) => tracing::debug!("skipped the CodeEntity coverage check: {e}"),
+    }
+}
+
+/// A committed `.gitattributes` line without a registered driver makes git fall
+/// back to a line merge of kg.nq without a word. Two cheap git calls; any
+/// failure (no git, not a repo, data dir outside the root) skips silently.
+fn warn_if_merge_driver_unregistered(data_dir: &Path) {
+    let root = project_root();
+    let Some(kg) = init::kg_rel_path(&root, data_dir) else {
+        return;
+    };
+    if init::merge_driver_status(&root, &kg) == init::MergeDriverStatus::Unregistered {
+        tracing::warn!(
+            "{kg} is set to merge with the moosedev-kg git driver, but this clone has not registered it, \
+             so git will fall back to a line merge of kg.nq. Run `moosedev init` in this clone to register the driver."
+        );
     }
 }
 
@@ -1851,7 +1868,7 @@ fn print_init_report(opts: &init::InitOptions, report: &init::InitReport, path_n
         "  2. Seed project memory: run MOOSEDev's bootstrap skill (skills/bootstrap-existing-codebase.md)."
     );
     println!(
-        "  3. Commit {}/kg.nq to version your project's memory with the code.",
+        "  3. Commit {}/kg.nq and .gitattributes to version your project's memory with the code.",
         opts.data_dir.trim_end_matches('/')
     );
 }

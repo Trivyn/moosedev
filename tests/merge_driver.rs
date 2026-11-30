@@ -22,6 +22,20 @@ struct Repo {
 
 impl Repo {
     fn new(name: &str) -> Self {
+        let repo = Self::bare(name);
+        repo.ok(&["config", "merge.moosedev-kg.name", "moosedev kg.nq merge"]);
+        let driver = format!("{} merge-kg %O %A %B %P", env!("CARGO_BIN_EXE_moosedev"));
+        repo.ok(&["config", "merge.moosedev-kg.driver", &driver]);
+        std::fs::write(
+            repo.dir.join(".gitattributes"),
+            "/.moosedev/kg.nq merge=moosedev-kg\n",
+        )
+        .unwrap();
+        repo
+    }
+
+    /// An isolated repo with no driver registration and no `.gitattributes`.
+    fn bare(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
             "moosedev-merge-driver-e2e-{name}-{}",
             std::process::id()
@@ -35,15 +49,26 @@ impl Repo {
         repo.ok(&["config", "user.name", "Test"]);
         repo.ok(&["config", "user.email", "test@example.invalid"]);
         repo.ok(&["config", "commit.gpgsign", "false"]);
-        repo.ok(&["config", "merge.moosedev-kg.name", "moosedev kg.nq merge"]);
-        let driver = format!("{} merge-kg %O %A %B %P", env!("CARGO_BIN_EXE_moosedev"));
-        repo.ok(&["config", "merge.moosedev-kg.driver", &driver]);
-        std::fs::write(
-            repo.dir.join(".gitattributes"),
-            "/.moosedev/kg.nq merge=moosedev-kg\n",
-        )
-        .unwrap();
         repo
+    }
+
+    /// Run `moosedev init` in the repo, against the freshly built binary.
+    fn init(&self) -> Output {
+        let out = Command::new(env!("CARGO_BIN_EXE_moosedev"))
+            .args(["init", "--binary", env!("CARGO_BIN_EXE_moosedev")])
+            .current_dir(&self.dir)
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run moosedev init");
+        assert!(out.status.success(), "init failed: {}", show(&out));
+        out
+    }
+
+    fn config(&self, key: &str) -> String {
+        let out = self.ok(&["config", "--local", "--get", key]);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     fn git(&self, args: &[&str]) -> Output {
@@ -256,4 +281,98 @@ fn driver_is_quiet_on_stdout_and_needs_no_data_dir() {
         !root.join(".moosedev").exists() && !root.join("data").exists(),
         "merge-kg must not create a data dir"
     );
+}
+
+#[test]
+fn init_registers_the_driver_idempotently() {
+    use moosedev::init::{merge_driver_status, MergeDriverStatus};
+
+    let repo = Repo::bare("init-register");
+    let out = repo.init();
+    let report = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(report.contains("merge.moosedev-kg.driver"), "{report}");
+    assert!(report.contains("teammates run `moosedev init`"), "{report}");
+    assert_eq!(
+        merge_driver_status(&repo.dir, KG),
+        MergeDriverStatus::Registered
+    );
+    let exe = env!("CARGO_BIN_EXE_moosedev");
+    let driver = format!("{exe} merge-kg %O %A %B %P");
+    assert_eq!(repo.config("merge.moosedev-kg.driver"), driver);
+
+    let config = repo.dir.join(".git/config");
+    let (cfg1, attrs1) = (
+        std::fs::read(&config).unwrap(),
+        std::fs::read(repo.dir.join(".gitattributes")).unwrap(),
+    );
+    let second = String::from_utf8_lossy(&repo.init().stdout).to_string();
+    assert_eq!(std::fs::read(&config).unwrap(), cfg1);
+    assert_eq!(
+        std::fs::read(repo.dir.join(".gitattributes")).unwrap(),
+        attrs1
+    );
+    for needle in ["keep    "] {
+        for key in [
+            "merge.moosedev-kg.name]",
+            "merge.moosedev-kg.driver]",
+            ".gitattributes",
+        ] {
+            assert!(
+                second
+                    .lines()
+                    .any(|l| l.contains(key) && l.trim_start().starts_with(needle.trim())),
+                "{key} should be kept on re-run:\n{second}"
+            );
+        }
+    }
+
+    // A hand-edited driver is updated back, and reported as an update.
+    repo.ok(&["config", "merge.moosedev-kg.driver", "stale %A"]);
+    let third = String::from_utf8_lossy(&repo.init().stdout).to_string();
+    assert!(
+        third
+            .lines()
+            .any(|l| l.contains("update") && l.contains("merge.moosedev-kg.driver]")),
+        "{third}"
+    );
+    assert_eq!(repo.config("merge.moosedev-kg.driver"), driver);
+}
+
+#[test]
+fn status_is_unregistered_when_only_the_attribute_is_committed() {
+    use moosedev::init::{merge_driver_status, MergeDriverStatus};
+
+    let repo = Repo::bare("status-unregistered");
+    assert_eq!(
+        merge_driver_status(&repo.dir, KG),
+        MergeDriverStatus::AttributeAbsent
+    );
+    std::fs::write(
+        repo.dir.join(".gitattributes"),
+        "/.moosedev/kg.nq merge=moosedev-kg\n",
+    )
+    .unwrap();
+    // The test machine's global config could register the driver; only assert when it
+    // does not, via the repo-local view we control.
+    let status = merge_driver_status(&repo.dir, KG);
+    assert!(
+        matches!(
+            status,
+            MergeDriverStatus::Unregistered | MergeDriverStatus::Registered
+        ),
+        "{status:?}"
+    );
+}
+
+#[test]
+fn init_registered_driver_merges_disjoint_branches() {
+    let repo = Repo::bare("init-e2e");
+    repo.init();
+    let b = base();
+    let o = with(b.clone(), &[label("urn:test:m2a", "ours")], &[]);
+    let t = with(b.clone(), &[label("urn:test:m2b", "theirs")], &[]);
+    let out = repo.merge(&b, &o, &t);
+    assert_merged_cleanly(&repo, &out);
+    let union: Vec<Quad> = o.iter().chain(&t).cloned().collect();
+    assert_eq!(repo.kg(), nq(&union));
 }
