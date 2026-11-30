@@ -310,7 +310,9 @@ removed, so a record ends up with two lifecycle statuses.
 
 A running server does not overwrite a `kg.nq` that changed underneath it, for
 example after `git pull`. On the next capture it three-way merges the change
-into its store against `kg.nq.base`, then exports. If the change conflicts
+into its store against `kg.nq.base`, then exports. If another write is in
+progress at that moment, the merge waits for it to finish and runs a few seconds
+later. If the change conflicts
 with the store, does not parse, or the file is mid-merge, the server refuses
 the write and leaves `kg.nq` as it is. Restarting the server reconciles the
 file too.

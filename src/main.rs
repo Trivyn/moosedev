@@ -825,14 +825,16 @@ fn load_repo_dotenv() -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = parse_mode(&args)?;
-
     // The merge driver runs before any global startup work. Git runs it mid-merge, and a
     // startup error here (a malformed `.env`) would exit non-zero with `%A` still plain
     // ours — the fail-open the driver exists to prevent. It reads no `.env`, opens no store
     // or data dir, and reports on stderr itself; MOOSEDEV_ONTOLOGY_DIR from the real
-    // environment still applies.
-    if let Mode::MergeKg(args) = &mode {
+    // environment still applies. Only this mode parses early: every other mode's parsing
+    // reads env-derived defaults (bootstrap's ontology/skills dirs) and must follow `.env`.
+    if args.first().map(String::as_str) == Some("merge-kg") {
+        let Mode::MergeKg(args) = parse_mode(&args)? else {
+            unreachable!("parse_mode maps `merge-kg` to Mode::MergeKg");
+        };
         let outcome = moosedev::merge_driver::run(
             &args.base,
             &args.ours,
@@ -845,6 +847,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     load_repo_dotenv()?;
+    let mode = parse_mode(&args)?;
 
     // Logs MUST go to stderr — stdout carries the MCP JSON-RPC framing.
     tracing_subscriber::fmt()
@@ -985,6 +988,8 @@ async fn main() -> anyhow::Result<()> {
         Mode::MergeKg(_) => unreachable!("merge-kg is dispatched before startup"),
         Mode::Stdio => {
             let server = runtime::build_server(&data_dir, &ontology_dir()).await?;
+            // stderr: stdout is the JSON-RPC channel.
+            warn_if_merge_driver_unregistered(&data_dir);
             runtime::serve_stdio(server).await
         }
     }
@@ -2100,6 +2105,33 @@ mod tests {
         std::env::remove_var(missing_key);
         std::env::remove_var(existing_key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `bootstrap` resolves its ontology dir at parse time, so `parse_mode` must run
+    /// AFTER `.env` loading (as in `main`) for a `.env`-only override to apply.
+    #[test]
+    fn bootstrap_parse_sees_ontology_dir_from_dotenv() {
+        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let dir =
+            std::env::temp_dir().join(format!("moosedev-bootstrap-dotenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dotenv = dir.join(".env");
+        std::fs::write(&dotenv, "MOOSEDEV_ONTOLOGY_DIR=/from/dotenv/onto\n").unwrap();
+        let saved = std::env::var("MOOSEDEV_ONTOLOGY_DIR").ok();
+        std::env::remove_var("MOOSEDEV_ONTOLOGY_DIR");
+
+        assert!(load_dotenv_file(&dotenv).unwrap());
+        let mode = parse_mode(&argv(&["bootstrap", "--temporal"])).unwrap();
+        match saved {
+            Some(v) => std::env::set_var("MOOSEDEV_ONTOLOGY_DIR", v),
+            None => std::env::remove_var("MOOSEDEV_ONTOLOGY_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let Mode::Bootstrap(args) = mode else {
+            panic!("expected bootstrap");
+        };
+        assert_eq!(args.ontology_dir, PathBuf::from("/from/dotenv/onto"));
     }
 
     /// Fresh, empty scratch directory for one test (unique per test AND per

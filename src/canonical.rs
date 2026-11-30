@@ -266,6 +266,12 @@ pub enum WriteThrough {
     /// `kg.nq` changed on disk since the last sync (e.g. a `git pull`): it was
     /// three-way merged into the store as a delta, then the store re-exported.
     Reconciled { inserted: usize, removed: usize },
+    /// `kg.nq` changed on disk and the reconcile was put off because a host
+    /// writer held the writer gate (see [`WriteThrottle::with_writer_gate`]).
+    /// Nothing was applied or published: `kg.nq`, its base and stamp are
+    /// untouched. Only the throttle's gated export returns this; it retries
+    /// from its trailing flush.
+    Deferred,
 }
 
 /// Write-through declined to publish: `kg.nq` changed on disk since the last
@@ -288,6 +294,14 @@ impl std::error::Error for WriteThroughRefused {}
 /// `AppState::note_project_write`). `apply` runs inside a store transaction,
 /// which holds the store's writer lock: a lock the hook holds across `apply`
 /// must never be taken by a thread that is inside a store transaction.
+///
+/// Lock order for a throttled runtime reconcile: writer gate (the host's
+/// proposal-write lock) → export lock → whatever the hook takes (the
+/// enrichment lock) → store transaction. The trailing flush follows it
+/// literally. The synchronous export only *tries* the gate, under the export
+/// lock, and defers instead of waiting, so that inverted edge can never block:
+/// a gate holder may wait on the export lock (it writes through from inside
+/// its critical section) without deadlocking against the reconcile.
 pub type ReconcileHook =
     Arc<dyn Fn(&mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> + Send + Sync>;
 
@@ -310,6 +324,31 @@ pub fn write_through_with(
     store: &Store,
     data_dir: &Path,
     hook: Option<&ReconcileHook>,
+) -> anyhow::Result<WriteThrough> {
+    write_through_gated(store, data_dir, hook, Gate::Open)
+}
+
+/// How a runtime reconcile excludes the host's read-then-write critical
+/// sections. A capture that read a status before the reconcile and writes
+/// after it would commit a stale change (two lifecycle statuses); the snapshot
+/// recheck only sees writes that landed *before* the reconcile's transaction.
+#[derive(Clone, Copy)]
+enum Gate<'a> {
+    /// No host writers to exclude (CLI paths, plain [`write_through`]).
+    Open,
+    /// Take the gate without waiting for the reconcile; when it is held
+    /// (possibly by this very thread, writing through from inside its critical
+    /// section) defer with [`WriteThrough::Deferred`].
+    Try(&'a Mutex<()>),
+    /// The caller already holds the gate.
+    Held,
+}
+
+fn write_through_gated(
+    store: &Store,
+    data_dir: &Path,
+    hook: Option<&ReconcileHook>,
+    gate: Gate<'_>,
 ) -> anyhow::Result<WriteThrough> {
     // Serialize snapshot creation as well as publication. Serializing only the
     // rename would let an older snapshot overwrite a newer export, and the
@@ -370,6 +409,19 @@ pub fn write_through_with(
     // Merged once outside any lock, so an unmergeable file is refused without
     // blocking store writers or enrichment.
     let delta = merge_or_refuse(&dump.text)?;
+
+    // Exclude the host's read-then-write critical sections until the sync
+    // point is recorded. Never wait here: this runs under the export lock, and
+    // a gate holder may be waiting on that lock (see [`ReconcileHook`]). The
+    // gate guards no data, so a poisoned one is still usable.
+    let _gate = match gate {
+        Gate::Open | Gate::Held => None,
+        Gate::Try(gate) => match gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(WriteThrough::Deferred),
+        },
+    };
 
     // The delta must land on exactly the asserted state it was computed from:
     // captures run outside EXPORT_LOCK, and one that touched the same quads
@@ -566,10 +618,17 @@ const QUIESCENCE_WINDOW: Duration = Duration::from_secs(2);
 /// tests) every write falls back to the synchronous export. All failures are
 /// best-effort: a missed flush (crash, error) is repaired by the
 /// missed-export branch of [`sync_on_startup`] at the next boot.
+///
+/// With a writer gate ([`Self::with_writer_gate`]), a runtime reconcile never
+/// interleaves with a gate holder: the synchronous export defers it when the
+/// gate is busy, and the trailing flush takes the gate (blocking, from a
+/// thread that holds nothing) before it exports.
 pub struct WriteThrottle {
     inner: Arc<ThrottleInner>,
     /// Wraps a runtime reconcile (see [`write_through_with`]).
     reconcile_hook: Option<ReconcileHook>,
+    /// Held across a runtime reconcile (see [`Self::with_writer_gate`]).
+    writer_gate: Option<Arc<Mutex<()>>>,
 }
 
 struct ThrottleInner {
@@ -595,6 +654,7 @@ impl WriteThrottle {
                 trailing_scheduled: AtomicBool::new(false),
             }),
             reconcile_hook: None,
+            writer_gate: None,
         }
     }
 
@@ -605,8 +665,20 @@ impl WriteThrottle {
         self
     }
 
+    /// Hold `gate` across every runtime reconcile (merge recheck, delta, sync
+    /// point and publication). The host takes it around each read-then-write
+    /// critical section, so a reconcile cannot commit between such a
+    /// section's preflight read and its write. Host writers may write through
+    /// while holding it: the synchronous export then defers the reconcile to
+    /// the trailing flush instead of waiting on a lock its own caller holds.
+    pub fn with_writer_gate(mut self, gate: Arc<Mutex<()>>) -> Self {
+        self.writer_gate = Some(gate);
+        self
+    }
+
     /// Note one successful project-graph write and keep `kg.nq` in step:
-    /// leading edge exports now, a burst defers to one trailing flush.
+    /// leading edge exports now, a burst (or a reconcile deferred by a busy
+    /// writer gate) goes to one trailing flush.
     pub fn note_write(&self, store: &Store, data_dir: &Path) {
         let now = Instant::now();
         let in_burst = {
@@ -622,24 +694,36 @@ impl WriteThrottle {
         };
 
         let hook = self.reconcile_hook.as_ref();
-        if !in_burst {
-            export_best_effort(store, data_dir, hook);
+        let gate = self.writer_gate.as_deref().map_or(Gate::Open, Gate::Try);
+        if !in_burst && export_best_effort(store, data_dir, hook, gate) == Flush::Done {
             return;
         }
+        // A burst, or a reconcile deferred because the writer gate is busy.
         if self.inner.trailing_scheduled.swap(true, Ordering::AcqRel) {
-            return; // a trailing flush is already pending for this burst
+            return; // a pending trailing flush covers this write
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            // No runtime to defer on — behave like plain write-through.
             self.inner
                 .trailing_scheduled
                 .store(false, Ordering::Release);
-            export_best_effort(store, data_dir, hook);
+            // No runtime to defer on: a burst exports now like plain
+            // write-through; a reconcile that cannot take the gate is refused.
+            if in_burst && export_best_effort(store, data_dir, hook, gate) == Flush::Done {
+                return;
+            }
+            tracing::error!(
+                "[canonical] kg.nq write-through refused: {} changed on disk since the last \
+                 sync, and merging it must wait for a concurrent graph write, but there is no \
+                 runtime to retry on. kg.nq and its base/stamp are untouched; the next write or \
+                 a restart reconciles it.",
+                canonical_path(data_dir).display()
+            );
             return;
         };
 
         let inner = self.inner.clone();
         let hook = self.reconcile_hook.clone();
+        let writer_gate = self.writer_gate.clone();
         let store = store.clone();
         let data_dir = data_dir.to_path_buf();
         handle.spawn(async move {
@@ -659,21 +743,60 @@ impl WriteThrottle {
             // Clear BEFORE exporting so a write racing the export schedules a
             // fresh trailing flush rather than being silently absorbed.
             inner.trailing_scheduled.store(false, Ordering::Release);
-            export_best_effort(&store, &data_dir, hook.as_ref());
+            // Take the gate first (lock order: gate, then export lock). Waiting
+            // is safe here — this thread holds nothing — but it blocks, so it
+            // runs off the async workers.
+            let flush = tokio::task::spawn_blocking(move || {
+                let held = writer_gate
+                    .as_ref()
+                    .map(|gate| gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+                let gate = if held.is_some() {
+                    Gate::Held
+                } else {
+                    Gate::Open
+                };
+                export_best_effort(&store, &data_dir, hook.as_ref(), gate);
+            });
+            if let Err(e) = flush.await {
+                tracing::warn!(
+                    "canonical kg.nq trailing flush failed (self-heals on next write or \
+                     startup): {e}"
+                );
+            }
         });
     }
+}
+
+/// Whether [`export_best_effort`] finished (successfully or not) or was
+/// deferred by a busy writer gate and still needs a flush.
+#[derive(Debug, PartialEq, Eq)]
+enum Flush {
+    Done,
+    Deferred,
 }
 
 /// A refusal is logged at `error!`: unlike an I/O failure it does not
 /// self-heal — kg.nq and the store stay diverged until someone resolves the
 /// file or restarts — so it must stand out. Transient failures stay `warn!`.
-fn export_best_effort(store: &Store, data_dir: &Path, hook: Option<&ReconcileHook>) {
-    match write_through_with(store, data_dir, hook) {
+fn export_best_effort(
+    store: &Store,
+    data_dir: &Path,
+    hook: Option<&ReconcileHook>,
+    gate: Gate<'_>,
+) -> Flush {
+    match write_through_gated(store, data_dir, hook, gate) {
         Ok(WriteThrough::Exported) => {}
         Ok(WriteThrough::Reconciled { inserted, removed }) => tracing::info!(
             "[canonical] kg.nq changed on disk since the last sync; three-way merged it into \
              the store ({inserted} quad(s) inserted, {removed} removed) and re-exported"
         ),
+        Ok(WriteThrough::Deferred) => {
+            tracing::debug!(
+                "[canonical] kg.nq changed on disk; reconcile deferred until a concurrent graph \
+                 write finishes"
+            );
+            return Flush::Deferred;
+        }
         Err(e) if e.is::<WriteThroughRefused>() => {
             tracing::error!("[canonical] kg.nq write-through refused: {e}")
         }
@@ -681,6 +804,7 @@ fn export_best_effort(store: &Store, data_dir: &Path, hook: Option<&ReconcileHoo
             "canonical kg.nq write-through failed (self-heals on next write or startup): {e}"
         ),
     }
+    Flush::Done
 }
 
 fn hydrate(store: &Store, text: &str, mode: ImportMode) -> anyhow::Result<GraphImport> {
@@ -1388,6 +1512,198 @@ mod tests {
         throttle.note_write(&store, &dir);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(has(&store, &label(9)));
+        assert_synced_to_store(&store, &dir);
+    }
+
+    // ---- writer gate: a reconcile never interleaves with a host writer ----
+
+    /// rec1 `accepted` exported; then a pull supersedes it on disk. Returns the
+    /// store, data dir, a gated throttle (window `window`, hook counting its
+    /// calls), the gate and the call counter.
+    fn gated_fixture(
+        tag: &str,
+        window: Duration,
+    ) -> (
+        Store,
+        PathBuf,
+        WriteThrottle,
+        Arc<Mutex<()>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (store, dir) = throttle_fixture(tag);
+        store.insert(&label(1)).unwrap();
+        store.insert(&status(1, "accepted")).unwrap();
+        write_through(&store, &dir).unwrap();
+        std::fs::write(
+            canonical_path(&dir),
+            nquads(&[label(1), status(1, "superseded")]),
+        )
+        .unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let throttle = WriteThrottle::new(window)
+            .with_reconcile_hook(Arc::new(move |apply| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                apply()
+            }))
+            .with_writer_gate(gate.clone());
+        (store, dir, throttle, gate, calls)
+    }
+
+    fn statuses(store: &Store) -> Vec<String> {
+        let mut found: Vec<String> = ["accepted", "superseded", "deprecated"]
+            .into_iter()
+            .filter(|value| has(store, &status(1, value)))
+            .map(str::to_string)
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// A runtime the trailing flush can run on while the test thread blocks.
+    fn flush_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Take `gate` on another thread, run `while_held` there once it is held,
+    /// and keep it until `release` is sent.
+    fn hold_gate(
+        gate: Arc<Mutex<()>>,
+        while_held: impl FnOnce() + Send + 'static,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = gate.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            while_held();
+        });
+        held_rx.recv().unwrap();
+        (release_tx, holder)
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// While a host writer holds the gate, the reconcile defers and touches
+    /// nothing — not even after the window passes; once the gate is released
+    /// the trailing flush reconciles.
+    #[test]
+    fn gated_reconcile_defers_until_the_gate_is_released() {
+        let window = Duration::from_millis(100);
+        let (store, dir, throttle, gate, calls) = gated_fixture("gate-defer", window);
+        let before = sync_files(&dir);
+        let runtime = flush_runtime();
+        let _enter = runtime.enter();
+        let (release, holder) = hold_gate(gate, || {});
+
+        insert_record(&store, 2); // an isolated write: the leading-edge export
+        throttle.note_write(&store, &dir);
+        assert_eq!(
+            sync_files(&dir),
+            before,
+            "deferred: kg.nq/base/stamp untouched"
+        );
+        assert_eq!(statuses(&store), ["accepted"], "deferred: nothing applied");
+        std::thread::sleep(window * 5);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the flush waits on the gate"
+        );
+        assert_eq!(sync_files(&dir), before, "still untouched while held");
+
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        wait_until("the trailing reconcile", || {
+            calls.load(Ordering::SeqCst) == 1 && canonical_text(&dir).contains("rec2")
+        });
+        assert_eq!(statuses(&store), ["superseded"]);
+        assert!(has(&store, &label(2)), "the local write survives");
+        assert_synced_to_store(&store, &dir);
+    }
+
+    /// The original race: a retraction read `accepted` under the gate, the
+    /// reconcile tried to commit the pulled `superseded`, then the retraction
+    /// committed `deprecated` from its stale read. Ungated, the reconcile
+    /// commits first and the record ends with two statuses. Gated, the
+    /// reconcile defers until the retraction is done, then sees it and refuses.
+    #[test]
+    fn reconcile_cannot_commit_inside_a_writers_read_then_write() {
+        let window = Duration::from_millis(100);
+        let (store, dir, throttle, gate, calls) = gated_fixture("gate-race", window);
+        let before = sync_files(&dir);
+        let runtime = flush_runtime();
+        let _enter = runtime.enter();
+
+        let retraction = store.clone();
+        let (release, holder) = hold_gate(gate, move || {
+            // Commit from the preflight read taken under the gate.
+            let mut txn = retraction.start_transaction().unwrap();
+            txn.remove(status(1, "accepted").as_ref());
+            txn.insert(status(1, "deprecated").as_ref());
+            txn.commit().unwrap();
+        });
+        assert_eq!(
+            statuses(&store),
+            ["accepted"],
+            "the retraction's preflight read"
+        );
+
+        // Another write's write-through attempts the reconcile mid-retraction.
+        insert_record(&store, 2);
+        throttle.note_write(&store, &dir);
+        assert_eq!(statuses(&store), ["accepted"], "the reconcile deferred");
+        assert_eq!(sync_files(&dir), before);
+
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        // The flush now merges base `accepted` / ours `deprecated` / theirs
+        // `superseded`: a conflict, refused before the hook runs.
+        std::thread::sleep(window * 6);
+        assert_eq!(statuses(&store), ["deprecated"], "one status, not two");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was applied");
+        assert_eq!(
+            sync_files(&dir),
+            before,
+            "refused: kg.nq/base/stamp untouched"
+        );
+        let err = write_through(&store, &dir).unwrap_err();
+        assert!(err.is::<WriteThroughRefused>(), "{err}");
+    }
+
+    /// A writer that writes through from inside its own critical section (the
+    /// gate held by this very thread) must not deadlock: the reconcile defers.
+    /// With no runtime to retry on it is refused, untouched; the next write
+    /// after release reconciles.
+    #[test]
+    fn gated_reconcile_without_a_runtime_refuses_then_retries_on_the_next_write() {
+        let (store, dir, throttle, gate, calls) =
+            gated_fixture("gate-no-runtime", Duration::from_secs(60));
+        let before = sync_files(&dir);
+        {
+            let _held = gate.lock().unwrap();
+            insert_record(&store, 2);
+            throttle.note_write(&store, &dir);
+            assert_eq!(sync_files(&dir), before, "refused: untouched");
+            assert_eq!(statuses(&store), ["accepted"]);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        insert_record(&store, 3); // a burst write: no runtime, so exported now
+        throttle.note_write(&store, &dir);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(statuses(&store), ["superseded"]);
         assert_synced_to_store(&store, &dir);
     }
 

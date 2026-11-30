@@ -376,3 +376,42 @@ fn init_registered_driver_merges_disjoint_branches() {
     let union: Vec<Quad> = o.iter().chain(&t).cloned().collect();
     assert_eq!(repo.kg(), nq(&union));
 }
+
+/// `init --data-dir <dir>` must leave git resolving `merge=moosedev-kg` for the real
+/// kg path, whatever the directory is called.
+fn init_with_data_dir_resolves(name: &str, data_dir: &str) {
+    let repo = Repo::bare(name);
+    let out = Command::new(env!("CARGO_BIN_EXE_moosedev"))
+        .args(["init", "--binary", env!("CARGO_BIN_EXE_moosedev")])
+        .args(["--data-dir", data_dir])
+        .current_dir(&repo.dir)
+        .env("HOME", &repo.home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("run moosedev init");
+    assert!(out.status.success(), "init failed: {}", show(&out));
+    let kg = format!("{data_dir}/kg.nq");
+    let attr = repo.ok(&["check-attr", "merge", "--", &kg]);
+    let attr = String::from_utf8_lossy(&attr.stdout).trim().to_string();
+    assert!(attr.ends_with(": merge: moosedev-kg"), "{kg}: {attr}");
+    // No false positive on the sibling a raw `[1]` glob would have matched.
+    let sibling = repo.ok(&["check-attr", "merge", "--", "mem1/kg.nq"]);
+    assert!(
+        String::from_utf8_lossy(&sibling.stdout).contains("unspecified"),
+        "{}",
+        show(&sibling)
+    );
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(!report.contains("git does not resolve"), "{report}");
+}
+
+#[test]
+fn init_data_dir_with_a_space_resolves_to_the_driver() {
+    init_with_data_dir_resolves("datadir-space", "memory dir");
+}
+
+#[test]
+fn init_data_dir_with_glob_brackets_resolves_to_the_driver() {
+    init_with_data_dir_resolves("datadir-bracket", "mem[1]");
+}

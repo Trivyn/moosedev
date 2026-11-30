@@ -17,7 +17,6 @@
 //! `main.rs`, keeping [`init_project`] a pure function of its [`InitOptions`] so
 //! it is unit-testable against a temp dir.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -1057,14 +1056,11 @@ fn write_gitignore(
         return Ok(());
     }
     let path = opts.target_dir.join(".gitignore");
-    let existed = path.exists();
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_existing_bytes(&path)?;
+    let existed = existing.is_some();
+    let existing = existing.unwrap_or_default();
 
-    let have: HashSet<&str> = existing.lines().map(str::trim).collect();
-    let missing: Vec<&String> = lines
-        .iter()
-        .filter(|l| !have.contains(l.as_str()))
-        .collect();
+    let missing: Vec<&String> = lines.iter().filter(|l| !has_line(&existing, l)).collect();
     if missing.is_empty() {
         report.entries.push(Entry::new(path, Outcome::Skipped));
         return Ok(());
@@ -1072,17 +1068,15 @@ fn write_gitignore(
 
     let fresh_block = missing.len() == lines.len();
     let mut out = existing;
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
+    ensure_trailing_newline(&mut out);
     if fresh_block {
-        out.push_str(
-            "\n# MOOSEDev: ignore the derived store/vector cache and local config,\n# but commit the canonical project-graph text (kg.nq).\n",
+        out.extend_from_slice(
+            b"\n# MOOSEDev: ignore the derived store/vector cache and local config,\n# but commit the canonical project-graph text (kg.nq).\n",
         );
     }
     for line in &missing {
-        out.push_str(line);
-        out.push('\n');
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
     }
     std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
     report.entries.push(Entry::new(
@@ -1147,29 +1141,94 @@ fn write_gitattributes(opts: &InitOptions, report: &mut InitReport) -> anyhow::R
         ));
         return Ok(());
     };
-    let line = format!("/{kg} merge={MERGE_DRIVER}");
+    let line = format!("{} merge={MERGE_DRIVER}", gitattributes_pattern(&kg));
     let path = opts.target_dir.join(".gitattributes");
-    let existed = path.exists();
-    let mut out = std::fs::read_to_string(&path).unwrap_or_default();
-    if out.lines().any(|l| l.trim() == line) {
+    // Bytes, not `read_to_string`: git accepts non-UTF-8 in `.gitattributes`, and only a
+    // missing file may count as empty — any other failure must not become an overwrite.
+    let existing = read_existing_bytes(&path)?;
+    let existed = existing.is_some();
+    let mut out = existing.unwrap_or_default();
+    if has_line(&out, &line) {
         report.entries.push(Entry::new(path, Outcome::Skipped));
-        return Ok(());
+    } else {
+        ensure_trailing_newline(&mut out);
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+        std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
+        report.entries.push(Entry::new(
+            path,
+            if existed {
+                Outcome::Merged
+            } else {
+                Outcome::Created
+            },
+        ));
     }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    // Trust git's own resolution over our escaping: a rule that does not resolve to the
+    // driver for the real path is a silent fallback to line merges.
+    if git_output(&opts.target_dir, &["rev-parse", "--git-dir"]).is_some() {
+        let attr = git_output(&opts.target_dir, &["check-attr", "merge", "--", &kg]);
+        if !attr.is_some_and(|a| a.ends_with(&format!(": merge: {MERGE_DRIVER}"))) {
+            report.notes.push(format!(
+                "git does not resolve `merge={MERGE_DRIVER}` for {kg} from .gitattributes — add `{kg} merge={MERGE_DRIVER}` there by hand (quote the pattern if the path has spaces); until then kg.nq merges as plain text"
+            ));
+        }
     }
-    out.push_str(&line);
-    out.push('\n');
-    std::fs::write(&path, out).with_context(|| format!("write {}", path.display()))?;
-    report.entries.push(Entry::new(
-        path,
-        if existed {
-            Outcome::Merged
-        } else {
-            Outcome::Created
-        },
-    ));
     Ok(())
+}
+
+/// Read a file as bytes; only a missing file is `None`. Any other failure (a directory
+/// in its place, permissions) is an init error, never an invitation to overwrite.
+fn read_existing_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Does any `\n`-separated line of `haystack`, trimmed, equal `line`?
+fn has_line(haystack: &[u8], line: &str) -> bool {
+    haystack
+        .split(|&b| b == b'\n')
+        .any(|l| l.trim_ascii() == line.as_bytes())
+}
+
+fn ensure_trailing_newline(buf: &mut Vec<u8>) {
+    if !buf.is_empty() && buf.last() != Some(&b'\n') {
+        buf.push(b'\n');
+    }
+}
+
+/// The anchored gitattributes pattern for a project-relative path: glob metacharacters
+/// backslash-escaped, and the whole pattern in C-style double quotes when it holds
+/// whitespace or control characters (an unquoted space ends the pattern; `\ ` is not an
+/// escape for it in gitattributes, unlike gitignore).
+fn gitattributes_pattern(rel: &str) -> String {
+    let mut glob = String::from("/");
+    for c in rel.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            glob.push('\\');
+        }
+        glob.push(c);
+    }
+    if !glob
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+    {
+        return glob;
+    }
+    let mut quoted = String::from("\"");
+    for c in glob.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", c as u32)),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Quote `command` for git's `sh -c` driver execution when it needs it.
@@ -1587,6 +1646,45 @@ mod tests {
         );
         let body = std::fs::read_to_string(target.join(".gitattributes")).unwrap();
         assert_eq!(body, "*.png binary\n/.moosedev/kg.nq merge=moosedev-kg\n");
+    }
+
+    #[test]
+    fn gitattributes_keeps_non_utf8_bytes_and_appends() {
+        let target = temp_project("gitattr-nonutf8");
+        let original: &[u8] = b"# caf\xe9 \xff\n*.png binary";
+        std::fs::write(target.join(".gitattributes"), original).unwrap();
+        let report = init_project(&opts(&target)).unwrap();
+        assert_eq!(
+            outcome_for(&report, ".gitattributes"),
+            Some(&Outcome::Merged)
+        );
+        let body = std::fs::read(target.join(".gitattributes")).unwrap();
+        let mut expect = original.to_vec();
+        expect.extend_from_slice(b"\n/.moosedev/kg.nq merge=moosedev-kg\n");
+        assert_eq!(body, expect);
+    }
+
+    #[test]
+    fn gitattributes_read_error_is_an_init_error_not_an_overwrite() {
+        let target = temp_project("gitattr-readerr");
+        // A directory in its place: reading fails with something other than NotFound.
+        std::fs::create_dir(target.join(".gitattributes")).unwrap();
+        assert!(init_project(&opts(&target)).is_err());
+        assert!(target.join(".gitattributes").is_dir());
+    }
+
+    #[test]
+    fn gitattributes_pattern_escapes_and_quotes() {
+        assert_eq!(gitattributes_pattern(".moosedev/kg.nq"), "/.moosedev/kg.nq");
+        assert_eq!(gitattributes_pattern("mem[1]/kg.nq"), "/mem\\[1]/kg.nq");
+        assert_eq!(
+            gitattributes_pattern("memory dir/kg.nq"),
+            "\"/memory dir/kg.nq\""
+        );
+        assert_eq!(
+            gitattributes_pattern("a b[1]/kg.nq"),
+            "\"/a b\\\\[1]/kg.nq\""
+        );
     }
 
     #[test]
