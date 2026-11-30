@@ -1675,8 +1675,14 @@ mod tests {
 
         release.send(()).unwrap();
         holder.join().unwrap();
+        // Wait for the whole publication: kg.nq is renamed first, then the
+        // base and stamp are written, so kg.nq alone can be ahead of them.
         wait_until("the trailing reconcile", || {
-            calls.load(Ordering::SeqCst) == 1 && canonical_text(&dir).contains("rec2")
+            let text = canonical_text(&dir);
+            calls.load(Ordering::SeqCst) == 1
+                && text.contains("rec2")
+                && std::fs::read_to_string(base_path(&dir)).ok().as_deref() == Some(&text)
+                && read_stamp(&dir).as_deref() == Some(sha256_hex(&text).as_str())
         });
         assert_eq!(statuses(&store), ["superseded"]);
         assert!(has(&store, &label(2)), "the local write survives");
