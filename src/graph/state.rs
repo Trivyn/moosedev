@@ -98,6 +98,32 @@ fn reconcile_hook(
     })
 }
 
+/// The canonical reconcile's merge check: the `merge-kg` driver's SHACL check
+/// ([`crate::merge_shacl::ShaclChecker::new_violations`]), so a runtime `git pull`
+/// is refused when merging it would introduce a violation, just as `git merge`
+/// would be.
+///
+/// The checker copies the ontology and shape graphs out of the live store, which
+/// bootstrap loaded them into, on the first check, and keeps them. It validates
+/// in its own in-memory store, never the live one, so it is safe inside the
+/// reconcile's store transaction. Its swap lock is a leaf: nothing is taken
+/// under it. The common path checks under the export lock only; a merge
+/// recomputed inside the transaction is checked there too (rare).
+fn merge_shacl_check(store: &Store) -> crate::canonical::MergeCheck {
+    let live = store.clone();
+    let checker = std::sync::OnceLock::new();
+    Arc::new(move |result, ours, theirs| {
+        let checker = match checker.get() {
+            Some(checker) => checker,
+            None => {
+                let built = crate::merge_shacl::ShaclChecker::from_store(&live)?;
+                checker.get_or_init(|| built)
+            }
+        };
+        checker.new_violations(result, ours, theirs)
+    })
+}
+
 /// Open the persistent Oxigraph store under a MOOSEDev data directory.
 pub fn open_store(data_dir: &Path) -> anyhow::Result<Store> {
     Store::open(data_dir.join("kg")).map_err(|e| anyhow::anyhow!("open persistent store: {e}"))
@@ -311,6 +337,7 @@ impl AppState {
                 &enrich_lock,
                 &adr_memo,
             ))
+            .with_merge_check(merge_shacl_check(&store))
             .with_writer_gate(proposal_write_lock.clone());
 
         let llm_configured = llm_cfg.configured;
@@ -1254,6 +1281,126 @@ mod tests {
         state.note_project_write();
         assert_eq!(statuses(&state, &iri), ["deprecated"]);
         assert_eq!(sync_files(&state.data_dir), before, "refused: untouched");
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    // ---- the runtime reconcile applies the merge driver's SHACL check ----
+
+    const ENTITY: &str = "urn:test:fn";
+    const GLUE: &str = "urn:test:role/glue";
+    const BOUNDARY: &str = "urn:test:role/boundary";
+
+    fn project_quad(subject: &str, predicate: &str, object: impl Into<Term>) -> Quad {
+        Quad::new(
+            NamedNode::new_unchecked(subject),
+            NamedNode::new_unchecked(predicate),
+            object,
+            NamedNode::new_unchecked(PROJECT_KG_GRAPH_IRI),
+        )
+    }
+
+    fn plays(role: &str) -> Quad {
+        project_quad(
+            ENTITY,
+            &format!("{CODE}playsRole"),
+            NamedNode::new_unchecked(role),
+        )
+    }
+
+    /// A minimally conforming CodeEntity with no role, two CodeRoles and
+    /// `local` in the store, exported; then a `git pull` adds `pulled` on disk.
+    fn pulled_code_change(name: &str, local: &[Quad], pulled: &[Quad]) -> AppState {
+        let state = bootstrap_test_state(name);
+        let typed = |s: &str, class: &str| {
+            project_quad(
+                s,
+                moose::RDF_TYPE,
+                NamedNode::new_unchecked(format!("{CODE}{class}")),
+            )
+        };
+        let string = Literal::new_simple_literal;
+        let base = [
+            typed(ENTITY, "CodeEntity"),
+            project_quad(ENTITY, moose::RDFS_LABEL, string("entity fn")),
+            project_quad(
+                ENTITY,
+                &format!("{CODE}hasSubstrateSymbol"),
+                string("scip . fn()."),
+            ),
+            project_quad(ENTITY, &format!("{CODE}hasEntityKind"), string("Function")),
+            typed(GLUE, "CodeRole"),
+            typed(BOUNDARY, "CodeRole"),
+        ];
+        for quad in base.iter().chain(local) {
+            state.store.insert(quad).unwrap();
+        }
+        state.note_project_write();
+        let kg = crate::canonical::canonical_path(&state.data_dir);
+        let mut theirs =
+            crate::graph_import::parse_canonical(&std::fs::read_to_string(&kg).unwrap()).unwrap();
+        theirs.extend_from_slice(pulled);
+        std::fs::write(&kg, crate::export::canonical_nquads(theirs).unwrap()).unwrap();
+        state
+    }
+
+    /// The review's scenario: the pull recategorizes the entity to `boundary`
+    /// while this (stale) server recategorizes it to `glue`. Each side conforms
+    /// and the structural merge is clean, but publishing both roles would
+    /// break the code shapes' `sh:maxCount 1`: the reconcile is refused, with
+    /// kg.nq, base and stamp untouched and the store unchanged by it.
+    #[test]
+    fn a_reconcile_that_would_introduce_a_shacl_violation_is_refused() {
+        let state = pulled_code_change("reconcile-shacl-refused", &[], &[plays(BOUNDARY)]);
+        let before = sync_files(&state.data_dir);
+
+        state.store.insert(&plays(GLUE)).unwrap();
+        let store_before = crate::export::export_canonical_project(&state.store)
+            .unwrap()
+            .text;
+        state.note_project_write();
+
+        assert_eq!(
+            sync_files(&state.data_dir),
+            before,
+            "kg.nq/base/stamp untouched"
+        );
+        assert_eq!(
+            crate::export::export_canonical_project(&state.store)
+                .unwrap()
+                .text,
+            store_before,
+            "the store is unchanged: the capture stands, the pull is not applied"
+        );
+        assert!(!state.store.contains(&plays(BOUNDARY)).unwrap());
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    /// A violation the local side already had is not one the merge introduced:
+    /// a conforming pull of an unrelated change still lands.
+    #[test]
+    fn a_pre_existing_violation_does_not_block_a_reconcile() {
+        let label = project_quad(
+            "urn:test:other",
+            moose::RDFS_LABEL,
+            Literal::new_simple_literal("pulled"),
+        );
+        let state = pulled_code_change(
+            "reconcile-shacl-pre-existing",
+            &[plays(GLUE), plays(BOUNDARY)],
+            std::slice::from_ref(&label),
+        );
+        state.note_project_write();
+
+        assert!(state.store.contains(&label).unwrap(), "the pull landed");
+        assert!(state.store.contains(&plays(GLUE)).unwrap());
+        assert!(state.store.contains(&plays(BOUNDARY)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(crate::canonical::canonical_path(&state.data_dir)).unwrap(),
+            crate::export::export_canonical_project(&state.store)
+                .unwrap()
+                .text,
+            "kg.nq is the export of the reconciled store"
+        );
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 

@@ -5,7 +5,8 @@
 //! with `%A`'s content. `%O` may be empty (no common ancestor); `%P` is only for messages.
 //!
 //! The merge itself is [`crate::kg_merge`]. This module adds I/O, a SHACL check that turns
-//! violations the merge *introduced* into conflicts, and a fail-closed error path.
+//! violations the merge *introduced* into conflicts ([`crate::merge_shacl`], shared with the
+//! server's runtime reconcile), and a fail-closed error path.
 //!
 //! # Fail closed
 //! An internal error (an input that does not parse, such as one still carrying conflict
@@ -18,18 +19,16 @@
 //! The driver never opens the RocksDB store or the data dir, never starts a server, and
 //! needs no LLM, so it runs while a daemon holds the store lock.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
-use moose::shacl::{ShaclSeverity, ShaclViolation};
-use oxigraph::model::{BlankNode, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad};
-use oxigraph::store::Store;
+use oxigraph::model::Quad;
 
-use crate::graph::PROJECT_KG_GRAPH_IRI;
-use crate::kg_merge::{self, Conflict, ConflictReason, MergeInputs, MergeOutcome};
+use crate::kg_merge::{self, MergeInputs, MergeOutcome};
+use crate::merge_shacl::ShaclChecker;
+pub use crate::merge_shacl::{introduced, ViolationKey};
 
 /// What the driver did, and the process exit code git should see.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +104,9 @@ fn merge_files(
     )?;
     // A structural conflict already sends the file to a human; SHACL adds nothing then.
     if outcome.is_clean() {
-        let checker = ShaclChecker::new(ontology_dir)?;
-        outcome.conflicts = checker.new_violations(&outcome.result, &inputs)?;
+        let checker = ShaclChecker::from_ontology_dir(ontology_dir)?;
+        outcome.conflicts =
+            checker.new_violations(&outcome.result, &inputs.ours, &inputs.theirs)?;
     }
     let text = kg_merge::render(&outcome, &inputs.ours, &inputs.theirs)?;
     Ok(Merged {
@@ -225,136 +225,14 @@ fn text_merge(base: &Path, ours: &Path, theirs: &Path) -> anyhow::Result<Vec<u8>
     }
 }
 
-/// Identity of a SHACL violation across validation runs, from the report's structured
-/// fields (never the message text). Blank-node shapes (anonymous property shapes) are
-/// dropped from the key: their labels are not guaranteed stable between runs, and
-/// (focus, path, component, value) already identifies the finding.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ViolationKey {
-    pub focus_node: String,
-    pub path: Option<String>,
-    pub component: String,
-    pub value: Option<String>,
-    pub shape: Option<String>,
-}
-
-impl ViolationKey {
-    pub fn of(v: &ShaclViolation) -> Self {
-        Self {
-            focus_node: v.focus_node.clone(),
-            path: v.result_path.clone(),
-            component: v.source_constraint_component.clone(),
-            value: v.value.clone(),
-            shape: (!v.source_shape.starts_with("_:")).then(|| v.source_shape.clone()),
-        }
-    }
-}
-
-/// The result violations whose key occurs on neither side: the ones the merge introduced.
-/// A violation already present in ours or theirs was there before the merge and does not
-/// block it.
-pub fn introduced<'a, V>(
-    result: &'a BTreeMap<ViolationKey, V>,
-    ours: &BTreeMap<ViolationKey, V>,
-    theirs: &BTreeMap<ViolationKey, V>,
-) -> Vec<(&'a ViolationKey, &'a V)> {
-    result
-        .iter()
-        .filter(|(key, _)| !ours.contains_key(*key) && !theirs.contains_key(*key))
-        .collect()
-}
-
-/// An in-memory store with the ontologies loaded once; each check swaps the project graph.
-struct ShaclChecker {
-    store: Store,
-}
-
-impl ShaclChecker {
-    fn new(ontology_dir: &Path) -> anyhow::Result<Self> {
-        let store = Store::new()?;
-        crate::ontology::load_ontologies(&store, ontology_dir)
-            .with_context(|| format!("loading ontologies from {}", ontology_dir.display()))?;
-        Ok(Self { store })
-    }
-
-    /// Violation-severity results for `quads` as the project graph, by key. Warnings are
-    /// advisories and never affect conformance (as in `validate_project`). Unlike
-    /// `validate_project`, this includes the code shapes (see `run_merge_shacl_on`).
-    fn violations(&self, quads: &[Quad]) -> anyhow::Result<BTreeMap<ViolationKey, ShaclViolation>> {
-        let graph = NamedNodeRef::new(PROJECT_KG_GRAPH_IRI)?;
-        self.store.clear_graph(graph)?;
-        self.store.extend(quads.iter().cloned())?;
-        let report = crate::validation::run_merge_shacl_on(&self.store)?;
-        Ok(report
-            .violations
-            .into_iter()
-            .filter(|v| v.severity == ShaclSeverity::Violation)
-            .map(|v| (ViolationKey::of(&v), v))
-            .collect())
-    }
-
-    /// SHACL violations in `result` that neither side had, as conflicts on their focus node.
-    /// Ours and theirs are validated only when the result has violations at all.
-    fn new_violations(
-        &self,
-        result: &[Quad],
-        inputs: &MergeInputs,
-    ) -> anyhow::Result<Vec<Conflict>> {
-        let in_result = self.violations(result)?;
-        if in_result.is_empty() {
-            return Ok(Vec::new());
-        }
-        let in_ours = self.violations(&inputs.ours)?;
-        let in_theirs = self.violations(&inputs.theirs)?;
-        introduced(&in_result, &in_ours, &in_theirs)
-            .into_iter()
-            .map(|(key, v)| {
-                Ok(Conflict {
-                    subject: focus_subject(&key.focus_node)?,
-                    reason: ConflictReason::NewShaclViolation {
-                        message: violation_message(v),
-                    },
-                })
-            })
-            .collect()
-    }
-}
-
-fn focus_subject(focus: &str) -> anyhow::Result<NamedOrBlankNode> {
-    Ok(match focus.strip_prefix("_:") {
-        Some(id) => BlankNode::new(id)?.into(),
-        None => NamedNode::new(focus)
-            .with_context(|| format!("SHACL focus node {focus:?} is not an IRI"))?
-            .into(),
-    })
-}
-
-/// `<component> on <path> (value: <v>): <message>`, with local names for readability.
-fn violation_message(v: &ShaclViolation) -> String {
-    let mut out = local_name(&v.source_constraint_component).to_string();
-    if let Some(path) = &v.result_path {
-        out.push_str(&format!(" on {}", local_name(path)));
-    }
-    if let Some(value) = &v.value {
-        out.push_str(&format!(" (value: {value})"));
-    }
-    if let Some(message) = &v.message {
-        out.push_str(&format!(": {message}"));
-    }
-    out
-}
-
-fn local_name(iri: &str) -> &str {
-    iri.rsplit(['/', '#']).next().unwrap_or(iri)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::export::canonical_nquads;
+    use crate::graph::PROJECT_KG_GRAPH_IRI;
     use crate::graph_import::parse_canonical;
     use oxigraph::model::vocab::{rdf, rdfs, xsd};
-    use oxigraph::model::{Literal, Term};
+    use oxigraph::model::{Literal, NamedNode, Term};
     use std::path::PathBuf;
 
     const STATUS: &str = "urn:test:status";
@@ -608,30 +486,6 @@ mod tests {
         assert!(log.contains("do not `git add` it"), "{log}");
     }
 
-    fn key(focus: &str) -> ViolationKey {
-        ViolationKey {
-            focus_node: focus.into(),
-            path: Some("urn:p".into()),
-            component: "sh:ClassConstraintComponent".into(),
-            value: Some("urn:v".into()),
-            shape: None,
-        }
-    }
-
-    #[test]
-    fn introduced_is_the_result_minus_both_sides() {
-        let map = |focuses: &[&str]| -> BTreeMap<ViolationKey, ()> {
-            focuses.iter().map(|f| (key(f), ())).collect()
-        };
-        let result = map(&["urn:a", "urn:b", "urn:c"]);
-        let new = introduced(&result, &map(&["urn:a"]), &map(&["urn:b"]));
-        assert_eq!(
-            new.into_iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
-            vec![key("urn:c")]
-        );
-        assert!(introduced(&map(&["urn:a"]), &map(&[]), &map(&["urn:a"])).is_empty());
-    }
-
     /// C is a Constraint and X an AntiPattern in base. Ours retypes C to Requirement; theirs
     /// adds `X violates C`. Each side conforms; the structural merge is clean; the union has
     /// an AntiPattern violating a non-Constraint.
@@ -654,7 +508,7 @@ mod tests {
     #[test]
     fn interaction_only_shacl_violation_is_a_conflict() {
         let (b, o, t) = interaction();
-        let checker = ShaclChecker::new(&ontology_dir()).unwrap();
+        let checker = ShaclChecker::from_ontology_dir(&ontology_dir()).unwrap();
         for side in [&b, &o, &t] {
             let v = checker.violations(side).unwrap();
             assert!(v.is_empty(), "side must conform: {v:#?}");
@@ -706,7 +560,7 @@ mod tests {
     #[test]
     fn code_shape_max_count_broken_only_by_the_merge_is_a_conflict() {
         let (b, o, t) = role_interaction();
-        let checker = ShaclChecker::new(&ontology_dir()).unwrap();
+        let checker = ShaclChecker::from_ontology_dir(&ontology_dir()).unwrap();
         for side in [&b, &o, &t] {
             let v = checker.violations(side).unwrap();
             assert!(v.is_empty(), "side must conform: {v:#?}");
@@ -740,7 +594,7 @@ mod tests {
             &[typed("urn:test:C", "Requirement")],
             &[typed("urn:test:C", "Constraint")],
         );
-        let checker = ShaclChecker::new(&ontology_dir()).unwrap();
+        let checker = ShaclChecker::from_ontology_dir(&ontology_dir()).unwrap();
         assert_eq!(checker.violations(&o).unwrap().len(), 1, "ours violates");
         let t2 = with(t.clone(), &[label("urn:test:t1", "t1")], &[]);
         let files = write_files("shacl-old", &nq(&t), &nq(&o), &nq(&t2));

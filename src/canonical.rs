@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::export::{export_canonical_project, GraphDump};
 use crate::graph_import::{import_graph, parse_canonical, GraphImport, ImportFormat, ImportMode};
-use crate::kg_merge::{describe, three_way};
+use crate::kg_merge::{describe, three_way, Conflict};
 
 /// The committed canonical serialization, relative to the data dir.
 pub const CANONICAL_FILE_NAME: &str = "kg.nq";
@@ -194,10 +194,13 @@ pub fn sync_on_startup(store: &Store, data_dir: &Path) -> anyhow::Result<Startup
             let theirs = parse_canonical(text).map_err(unmergeable)?;
             // An empty text skips the three-way merge (it would delete every
             // base quad from the store) and keeps today's fallback.
+            // Structural only (`None`): the SHACL merge check runs in the `merge-kg` driver
+            // and the runtime reconcile, not here, where the ontologies are not loaded yet
+            // and a failed merge falls back to the union by design (non-fatal).
             let merge = if text.trim().is_empty() {
                 Merge::NoBase
             } else {
-                merge_external(data_dir, stamp.as_deref(), &dump.text, &theirs)?
+                merge_external(data_dir, stamp.as_deref(), &dump.text, &theirs, None)?
             };
             let fallback_reason = match merge {
                 Merge::Clean(delta) => {
@@ -237,6 +240,7 @@ pub fn sync_on_startup(store: &Store, data_dir: &Path) -> anyhow::Result<Startup
                 Merge::Conflicts(conflicts) => {
                     format!("the three-way merge conflicts:\n{conflicts}")
                 }
+                Merge::Unchecked(e) => format!("the merge could not be checked: {e:#}"),
             };
             let outcome = hydrate(store, text, ImportMode::Patch).map_err(unmergeable)?;
             write_sync_point_best_effort(data_dir, text, text_hash.as_deref().unwrap_or_default());
@@ -305,6 +309,19 @@ impl std::error::Error for WriteThroughRefused {}
 pub type ReconcileHook =
     Arc<dyn Fn(&mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> + Send + Sync>;
 
+/// Semantic check of a structurally clean runtime merge, called as
+/// `check(result, ours, theirs)`: returns the conflicts the merge introduced (the server
+/// passes [`crate::merge_shacl::ShaclChecker::new_violations`], the same SHACL check the
+/// `merge-kg` driver applies). Any conflict refuses the reconcile exactly like a
+/// structural one; an error refuses it too (fail closed). Without a check (plain
+/// [`write_through`], CLI paths, unit tests) the reconcile is structural only.
+///
+/// It runs on every merge the reconcile computes, including the one recomputed inside
+/// the store transaction when a capture landed after the snapshot, so it must not write
+/// to the store.
+pub type MergeCheck =
+    Arc<dyn Fn(&[Quad], &[Quad], &[Quad]) -> anyhow::Result<Vec<Conflict>> + Send + Sync>;
+
 /// Re-export the canonical text after a successful project-graph write.
 /// Best-effort by contract (mirrors the post-write provenance/dense-index
 /// steps): the caller warns on error and the next write retries.
@@ -314,18 +331,20 @@ pub type ReconcileHook =
 /// re-exported ([`WriteThrough::Reconciled`]); otherwise it refuses with a
 /// [`WriteThroughRefused`] error and writes nothing. Callers without a host
 /// cache to invalidate use this; the server goes through [`WriteThrottle`].
+/// The merge is structural only: no [`MergeCheck`].
 pub fn write_through(store: &Store, data_dir: &Path) -> anyhow::Result<WriteThrough> {
-    write_through_with(store, data_dir, None)
+    write_through_with(store, data_dir, None, None)
 }
 
 /// [`write_through`] with a [`ReconcileHook`] wrapping the reconcile's store
-/// mutation.
+/// mutation and a [`MergeCheck`] over every merge it computes.
 pub fn write_through_with(
     store: &Store,
     data_dir: &Path,
     hook: Option<&ReconcileHook>,
+    check: Option<&MergeCheck>,
 ) -> anyhow::Result<WriteThrough> {
-    write_through_gated(store, data_dir, hook, Gate::Open)
+    write_through_gated(store, data_dir, hook, check, Gate::Open)
 }
 
 /// How a runtime reconcile excludes the host's read-then-write critical
@@ -348,6 +367,7 @@ fn write_through_gated(
     store: &Store,
     data_dir: &Path,
     hook: Option<&ReconcileHook>,
+    check: Option<&MergeCheck>,
     gate: Gate<'_>,
 ) -> anyhow::Result<WriteThrough> {
     // Serialize snapshot creation as well as publication. Serializing only the
@@ -394,8 +414,10 @@ fn write_through_gated(
             "it does not parse as canonical N-Quads (unresolved merge conflict markers?): {e:#}"
         ))
     })?;
+    // The merge check (if any) runs on every merge computed here, so on the one
+    // actually applied, recomputed or not.
     let merge_or_refuse = |snapshot_text: &str| -> anyhow::Result<Delta> {
-        match merge_external(data_dir, stamp.as_deref(), snapshot_text, &theirs)? {
+        match merge_external(data_dir, stamp.as_deref(), snapshot_text, &theirs, check)? {
             Merge::Clean(delta) => Ok(delta),
             Merge::NoBase => Err(refuse(format!(
                 "there is no valid base snapshot ({}) to three-way merge it against",
@@ -404,10 +426,14 @@ fn write_through_gated(
             Merge::Conflicts(conflicts) => Err(refuse(format!(
                 "merging it with the local store conflicts:\n{conflicts}"
             ))),
+            Merge::Unchecked(e) => Err(refuse(format!(
+                "its merge with the local store could not be checked: {e:#}"
+            ))),
         }
     };
-    // Merged once outside any lock, so an unmergeable file is refused without
-    // blocking store writers or enrichment.
+    // Merged (and checked) once outside the gate, the hook's locks and the store
+    // transaction, so an unmergeable file is refused without blocking store
+    // writers or enrichment. Only a recompute below checks inside them.
     let delta = merge_or_refuse(&dump.text)?;
 
     // Exclude the host's read-then-write critical sections until the sync
@@ -488,16 +514,20 @@ enum Merge {
     NoBase,
     /// The described conflicts, one per line, capped.
     Conflicts(String),
+    /// Structurally clean, but the [`MergeCheck`] failed to run.
+    Unchecked(anyhow::Error),
 }
 
 /// Three-way merge of the on-disk text (`theirs`) into the store snapshot
 /// (`snapshot_text`, ours) over the last-synced base, as a delta against the
-/// snapshot.
+/// snapshot. A structurally clean result then goes through `check`, whose
+/// conflicts are reported like structural ones.
 fn merge_external(
     data_dir: &Path,
     stamp: Option<&str>,
     snapshot_text: &str,
     theirs: &[Quad],
+    check: Option<&MergeCheck>,
 ) -> anyhow::Result<Merge> {
     // A valid base that does not parse cannot happen in practice (only text
     // that parsed or was exported gets stamped); treat it as no base.
@@ -505,7 +535,13 @@ fn merge_external(
         return Ok(Merge::NoBase);
     };
     let ours = parse_canonical(snapshot_text)?;
-    let outcome = three_way(&base, &ours, theirs);
+    let mut outcome = three_way(&base, &ours, theirs);
+    if let (true, Some(check)) = (outcome.is_clean(), check) {
+        match check(&outcome.result, &ours, theirs) {
+            Ok(conflicts) => outcome.conflicts = conflicts,
+            Err(e) => return Ok(Merge::Unchecked(e)),
+        }
+    }
     if !outcome.is_clean() {
         let labels: Vec<Quad> = ours.iter().chain(theirs).chain(&base).cloned().collect();
         return Ok(Merge::Conflicts(describe_capped(
@@ -627,6 +663,8 @@ pub struct WriteThrottle {
     inner: Arc<ThrottleInner>,
     /// Wraps a runtime reconcile (see [`write_through_with`]).
     reconcile_hook: Option<ReconcileHook>,
+    /// Checks every merge a runtime reconcile computes (see [`MergeCheck`]).
+    merge_check: Option<MergeCheck>,
     /// Held across a runtime reconcile (see [`Self::with_writer_gate`]).
     writer_gate: Option<Arc<Mutex<()>>>,
 }
@@ -654,6 +692,7 @@ impl WriteThrottle {
                 trailing_scheduled: AtomicBool::new(false),
             }),
             reconcile_hook: None,
+            merge_check: None,
             writer_gate: None,
         }
     }
@@ -662,6 +701,13 @@ impl WriteThrottle {
     /// and the trailing export.
     pub fn with_reconcile_hook(mut self, hook: ReconcileHook) -> Self {
         self.reconcile_hook = Some(hook);
+        self
+    }
+
+    /// Check every merge a runtime reconcile computes with `check`, from both
+    /// the synchronous and the trailing export (see [`MergeCheck`]).
+    pub fn with_merge_check(mut self, check: MergeCheck) -> Self {
+        self.merge_check = Some(check);
         self
     }
 
@@ -694,8 +740,9 @@ impl WriteThrottle {
         };
 
         let hook = self.reconcile_hook.as_ref();
+        let check = self.merge_check.as_ref();
         let gate = self.writer_gate.as_deref().map_or(Gate::Open, Gate::Try);
-        if !in_burst && export_best_effort(store, data_dir, hook, gate) == Flush::Done {
+        if !in_burst && export_best_effort(store, data_dir, hook, check, gate) == Flush::Done {
             return;
         }
         // A burst, or a reconcile deferred because the writer gate is busy.
@@ -708,7 +755,7 @@ impl WriteThrottle {
                 .store(false, Ordering::Release);
             // No runtime to defer on: a burst exports now like plain
             // write-through; a reconcile that cannot take the gate is refused.
-            if in_burst && export_best_effort(store, data_dir, hook, gate) == Flush::Done {
+            if in_burst && export_best_effort(store, data_dir, hook, check, gate) == Flush::Done {
                 return;
             }
             tracing::error!(
@@ -723,6 +770,7 @@ impl WriteThrottle {
 
         let inner = self.inner.clone();
         let hook = self.reconcile_hook.clone();
+        let check = self.merge_check.clone();
         let writer_gate = self.writer_gate.clone();
         let store = store.clone();
         let data_dir = data_dir.to_path_buf();
@@ -755,7 +803,7 @@ impl WriteThrottle {
                 } else {
                     Gate::Open
                 };
-                export_best_effort(&store, &data_dir, hook.as_ref(), gate);
+                export_best_effort(&store, &data_dir, hook.as_ref(), check.as_ref(), gate);
             });
             if let Err(e) = flush.await {
                 tracing::warn!(
@@ -782,9 +830,10 @@ fn export_best_effort(
     store: &Store,
     data_dir: &Path,
     hook: Option<&ReconcileHook>,
+    check: Option<&MergeCheck>,
     gate: Gate<'_>,
 ) -> Flush {
-    match write_through_gated(store, data_dir, hook, gate) {
+    match write_through_gated(store, data_dir, hook, check, gate) {
         Ok(WriteThrough::Exported) => {}
         Ok(WriteThrough::Reconciled { inserted, removed }) => tracing::info!(
             "[canonical] kg.nq changed on disk since the last sync; three-way merged it into \
@@ -1326,7 +1375,7 @@ mod tests {
             racing.insert(&label(5)).unwrap(); // lands after the snapshot
             apply()
         });
-        let outcome = write_through_with(&store, &dir, Some(&hook)).unwrap();
+        let outcome = write_through_with(&store, &dir, Some(&hook), None).unwrap();
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1366,7 +1415,7 @@ mod tests {
             racing.insert(&status(1, "deprecated")).unwrap();
             apply()
         });
-        let err = write_through_with(&store, &dir, Some(&hook)).unwrap_err();
+        let err = write_through_with(&store, &dir, Some(&hook), None).unwrap_err();
 
         assert!(err.is::<WriteThroughRefused>(), "{err}");
         assert!(err.to_string().contains("competing replacement"), "{err}");
@@ -1397,7 +1446,7 @@ mod tests {
             std::fs::write(&restore.0, &restore.1).unwrap(); // `git checkout`
             Ok(())
         });
-        let err = write_through_with(&store, &dir, Some(&hook)).unwrap_err();
+        let err = write_through_with(&store, &dir, Some(&hook), None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("changed on disk during the export"),
@@ -1705,6 +1754,182 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(statuses(&store), ["superseded"]);
         assert_synced_to_store(&store, &dir);
+    }
+
+    // ---- the SHACL merge check (the `merge-kg` driver's) ----
+
+    const CODE: &str = "https://trivyn.io/ontologies/software/code#";
+    const ENTITY: &str = "urn:test:fn";
+    const GLUE: &str = "urn:test:role/glue";
+    const BOUNDARY: &str = "urn:test:role/boundary";
+
+    fn code_quad(subject: &str, local: &str, object: impl Into<oxigraph::model::Term>) -> Quad {
+        Quad::new(
+            NamedNode::new_unchecked(subject),
+            NamedNode::new_unchecked(format!("{CODE}{local}")),
+            object,
+            NamedNode::new_unchecked(crate::graph::PROJECT_KG_GRAPH_IRI),
+        )
+    }
+
+    fn typed_code(subject: &str, class: &str) -> Quad {
+        Quad::new(
+            NamedNode::new_unchecked(subject),
+            NamedNode::new_unchecked(moose::RDF_TYPE),
+            NamedNode::new_unchecked(format!("{CODE}{class}")),
+            NamedNode::new_unchecked(crate::graph::PROJECT_KG_GRAPH_IRI),
+        )
+    }
+
+    /// A CodeEntity carrying what CodeEntityShape requires, with no role, and two
+    /// CodeRole individuals (the merge driver's `role_interaction` base).
+    fn role_base() -> Vec<Quad> {
+        let string = Literal::new_simple_literal;
+        vec![
+            typed_code(ENTITY, "CodeEntity"),
+            lit_quad(
+                ENTITY,
+                "http://www.w3.org/2000/01/rdf-schema#label",
+                "entity fn",
+            ),
+            code_quad(ENTITY, "hasSubstrateSymbol", string("scip . fn().")),
+            code_quad(ENTITY, "hasEntityKind", string("Function")),
+            typed_code(GLUE, "CodeRole"),
+            typed_code(BOUNDARY, "CodeRole"),
+        ]
+    }
+
+    fn plays(role: &str) -> Quad {
+        code_quad(ENTITY, "playsRole", NamedNode::new_unchecked(role))
+    }
+
+    /// The real SHACL check (loaded from the shipped ontologies), counting its calls.
+    fn counted_shacl_check() -> (MergeCheck, Arc<std::sync::atomic::AtomicUsize>) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ontologies");
+        let checker = crate::merge_shacl::ShaclChecker::from_ontology_dir(&dir).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let check: MergeCheck = Arc::new(move |result, ours, theirs| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            checker.new_violations(result, ours, theirs)
+        });
+        (check, calls)
+    }
+
+    /// `role_base` exported and synced; then a `git pull` recategorizes the
+    /// entity to `boundary` on disk.
+    fn pulled_role(tag: &str) -> (Store, PathBuf) {
+        let (store, dir) = throttle_fixture(tag);
+        for quad in role_base() {
+            store.insert(&quad).unwrap();
+        }
+        write_through(&store, &dir).unwrap();
+        let mut pulled = role_base();
+        pulled.push(plays(BOUNDARY));
+        std::fs::write(canonical_path(&dir), nquads(&pulled)).unwrap();
+        (store, dir)
+    }
+
+    fn assert_refused_for_max_count(err: anyhow::Error) {
+        assert!(err.is::<WriteThroughRefused>(), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "\"entity fn\": new SHACL violation: MaxCountConstraintComponent on playsRole"
+            ),
+            "{message}"
+        );
+    }
+
+    /// The local store recategorizes the entity to `glue` while the pull made it
+    /// `boundary`: each side conforms and the structural merge is clean, but
+    /// the union breaks `playsRole`'s `sh:maxCount 1`. With the check the
+    /// reconcile is refused untouched; without one it is structural only.
+    #[test]
+    fn reconcile_introducing_a_shacl_violation_is_refused_untouched() {
+        let (store, dir) = pulled_role("shacl-refused");
+        store.insert(&plays(GLUE)).unwrap();
+        let before = sync_files(&dir);
+        let (check, calls) = counted_shacl_check();
+
+        let err = write_through_with(&store, &dir, None, Some(&check)).unwrap_err();
+        assert_refused_for_max_count(err);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sync_files(&dir), before, "kg.nq/base/stamp untouched");
+        assert!(has(&store, &plays(GLUE)), "the store keeps the capture");
+        assert!(!has(&store, &plays(BOUNDARY)), "nothing was applied");
+
+        // Structural only (plain write_through): the same merge lands.
+        assert!(matches!(
+            write_through(&store, &dir).unwrap(),
+            WriteThrough::Reconciled { inserted: 1, .. }
+        ));
+        assert!(has(&store, &plays(GLUE)) && has(&store, &plays(BOUNDARY)));
+    }
+
+    /// The first merge (snapshot: no local role) is clean and conforms; a
+    /// capture setting `glue` lands after the snapshot, so the reconcile
+    /// recomputes inside the transaction. The recomputed merge must be checked
+    /// too: it introduces the violation, so nothing is applied.
+    #[test]
+    fn shacl_check_covers_the_merge_recomputed_under_the_transaction() {
+        let (store, dir) = pulled_role("shacl-recompute");
+        let before = sync_files(&dir);
+        let (check, calls) = counted_shacl_check();
+        let racing = store.clone();
+        let hook: ReconcileHook = Arc::new(move |apply| {
+            racing.insert(&plays(GLUE)).unwrap(); // lands after the snapshot
+            apply()
+        });
+
+        let err = write_through_with(&store, &dir, Some(&hook), Some(&check)).unwrap_err();
+        assert_refused_for_max_count(err);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "checked first outside the locks, then again on the recompute"
+        );
+        assert_eq!(sync_files(&dir), before, "kg.nq/base/stamp untouched");
+        assert!(has(&store, &plays(GLUE)), "the racing capture stands");
+        assert!(
+            !has(&store, &plays(BOUNDARY)),
+            "the recomputed delta was not applied"
+        );
+    }
+
+    /// A conforming merge passes the check and reconciles as before.
+    #[test]
+    fn reconcile_passing_the_shacl_check_lands() {
+        let (store, dir) = pulled_role("shacl-clean");
+        insert_record(&store, 1);
+        let (check, calls) = counted_shacl_check();
+        assert_eq!(
+            write_through_with(&store, &dir, None, Some(&check)).unwrap(),
+            WriteThrough::Reconciled {
+                inserted: 1,
+                removed: 0
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(has(&store, &plays(BOUNDARY)) && has(&store, &label(1)));
+        assert_synced_to_store(&store, &dir);
+    }
+
+    /// A check that cannot run refuses the reconcile (fail closed), untouched.
+    #[test]
+    fn failing_shacl_check_refuses_untouched() {
+        let (store, dir) = pulled_role("shacl-error");
+        let before = sync_files(&dir);
+        let check: MergeCheck = Arc::new(|_, _, _| anyhow::bail!("ontologies unavailable"));
+        let err = write_through_with(&store, &dir, None, Some(&check)).unwrap_err();
+        assert!(err.is::<WriteThroughRefused>(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("could not be checked: ontologies unavailable"),
+            "{err}"
+        );
+        assert_eq!(sync_files(&dir), before);
+        assert!(!has(&store, &plays(BOUNDARY)));
     }
 
     /// Both sides moved: theirs superseded rec1 and dropped rec2; ours added

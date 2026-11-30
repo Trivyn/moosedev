@@ -117,8 +117,8 @@ pub fn run_project_shacl_on(store: &oxigraph::store::Store) -> anyhow::Result<Sh
     )
 }
 
-/// [`run_project_shacl_on`] plus the code ontology and its shapes, for the kg.nq merge
-/// driver only.
+/// [`run_project_shacl_on`] plus the code ontology and its shapes, for kg.nq merges only
+/// ([`crate::merge_shacl`]: the `merge-kg` driver and the server's runtime reconcile).
 ///
 /// The two differ on purpose. A merge must not introduce a violation of ANY loaded shape,
 /// and the code shapes hold the only `sh:maxCount 1` rules (`playsRole`, `hasCriticality`,

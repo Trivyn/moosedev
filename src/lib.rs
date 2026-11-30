@@ -22,6 +22,7 @@ pub mod llm;
 pub mod lsp;
 pub mod mcp;
 pub mod merge_driver;
+pub mod merge_shacl;
 pub mod ontology;
 pub mod policy;
 pub mod project;
