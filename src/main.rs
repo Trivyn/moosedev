@@ -78,6 +78,16 @@ enum Mode {
     Resolve(ResolveArgs),
     /// Print the resolved `skills/` dir + the agent workflow docs it holds.
     Skills,
+    /// Git merge driver for `.moosedev/kg.nq` (`merge-kg %O %A %B %P`).
+    MergeKg(MergeKgArgs),
+}
+
+struct MergeKgArgs {
+    base: PathBuf,
+    ours: PathBuf,
+    theirs: PathBuf,
+    /// Git's `%P`, for messages only.
+    path: Option<String>,
 }
 
 struct ExportArgs {
@@ -143,6 +153,10 @@ USAGE:
     moosedev resolve FILE LINE:COL
                               Resolve a source position to a code entity (debug)
     moosedev skills           List the shipped agent workflow docs (bootstrap, …)
+    moosedev merge-kg BASE OURS THEIRS [PATH]
+                              Git merge driver for .moosedev/kg.nq: three-way
+                              quad merge into OURS; exit 0 clean, 1 conflict
+                              (driver = moosedev merge-kg %O %A %B %P)
     moosedev --version        Print the version (matches the /api/v1/health version)
     moosedev --help           Show this help
 
@@ -216,6 +230,7 @@ fn parse_mode(args: &[String]) -> anyhow::Result<Mode> {
         Some("classify") => parse_classify(iter).map(|apply| Mode::Classify { apply }),
         Some("resolve") => parse_resolve(iter).map(Mode::Resolve),
         Some("skills") => Ok(Mode::Skills),
+        Some("merge-kg") => parse_merge_kg(iter).map(Mode::MergeKg),
         Some("--help" | "-h") => {
             println!("{USAGE}");
             std::process::exit(0);
@@ -227,7 +242,7 @@ fn parse_mode(args: &[String]) -> anyhow::Result<Mode> {
             std::process::exit(0);
         }
         Some(other) => anyhow::bail!(
-            "unknown argument {other:?} — expected export, import, init, bootstrap, index, mint, resolve, skills, lsp, --serve, --connect, --status, ui, --version, --help, or no arguments (stdio)"
+            "unknown argument {other:?} — expected export, import, init, bootstrap, index, mint, resolve, skills, merge-kg, lsp, --serve, --connect, --status, ui, --version, --help, or no arguments (stdio)"
         ),
     }
 }
@@ -356,6 +371,29 @@ fn parse_import<'a>(iter: impl Iterator<Item = &'a String>) -> anyhow::Result<Im
         format,
         scope,
         mode,
+    })
+}
+
+/// Parse `merge-kg`'s positionals: BASE OURS THEIRS, then git's optional `%P`.
+fn parse_merge_kg<'a>(iter: impl Iterator<Item = &'a String>) -> anyhow::Result<MergeKgArgs> {
+    let args: Vec<&String> = iter.collect();
+    let [base, ours, theirs, rest @ ..] = args.as_slice() else {
+        anyhow::bail!(
+            "merge-kg requires BASE OURS THEIRS [PATH] (git: merge-kg %O %A %B %P); got {} argument(s)",
+            args.len()
+        );
+    };
+    if rest.len() > 1 {
+        anyhow::bail!(
+            "merge-kg accepts at most 4 arguments; unexpected {:?}",
+            rest[1]
+        );
+    }
+    Ok(MergeKgArgs {
+        base: PathBuf::from(base.as_str()),
+        ours: PathBuf::from(ours.as_str()),
+        theirs: PathBuf::from(theirs.as_str()),
+        path: rest.first().map(|p| p.to_string()),
     })
 }
 
@@ -786,6 +824,26 @@ fn load_repo_dotenv() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = parse_mode(&args)?;
+
+    // The merge driver runs before any global startup work. Git runs it mid-merge, and a
+    // startup error here (a malformed `.env`) would exit non-zero with `%A` still plain
+    // ours — the fail-open the driver exists to prevent. It reads no `.env`, opens no store
+    // or data dir, and reports on stderr itself; MOOSEDEV_ONTOLOGY_DIR from the real
+    // environment still applies.
+    if let Mode::MergeKg(args) = &mode {
+        let outcome = moosedev::merge_driver::run(
+            &args.base,
+            &args.ours,
+            &args.theirs,
+            args.path.as_deref(),
+            &ontology_dir(),
+            &mut std::io::stderr(),
+        );
+        std::process::exit(outcome.exit_code());
+    }
+
     load_repo_dotenv()?;
 
     // Logs MUST go to stderr — stdout carries the MCP JSON-RPC framing.
@@ -808,9 +866,6 @@ async fn main() -> anyhow::Result<()> {
     if let Some(dir) = model_root_dir() {
         std::env::set_var("MOOSE_MODEL_DIR", dir);
     }
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = parse_mode(&args)?;
 
     // Runtime data lives in a per-repo, gitignored `.moosedev/` dir by convention
     // (mirrored by .mcp.json, .codex/config.toml, start-moosedev.sh, and the README).
@@ -926,6 +981,7 @@ async fn main() -> anyhow::Result<()> {
         Mode::Classify { apply } => classify_mode(&data_dir, apply).await,
         Mode::Resolve(args) => resolve_mode(&data_dir, args),
         Mode::Skills => skills_mode(),
+        Mode::MergeKg(_) => unreachable!("merge-kg is dispatched before startup"),
         Mode::Stdio => {
             let server = runtime::build_server(&data_dir, &ontology_dir()).await?;
             runtime::serve_stdio(server).await
@@ -1864,6 +1920,25 @@ mod tests {
     fn parse_lsp_accepts_no_args() {
         assert!(matches!(parse_mode(&argv(&["lsp"])).unwrap(), Mode::Lsp));
         assert!(parse_mode(&argv(&["lsp", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parse_merge_kg_takes_three_paths_and_an_optional_pathname() {
+        let Mode::MergeKg(args) = parse_mode(&argv(&["merge-kg", "O", "A", "B"])).unwrap() else {
+            panic!("expected merge-kg");
+        };
+        assert_eq!(
+            (args.base, args.ours, args.theirs, args.path),
+            ("O".into(), "A".into(), "B".into(), None)
+        );
+        let Mode::MergeKg(args) =
+            parse_mode(&argv(&["merge-kg", "O", "A", "B", ".moosedev/kg.nq"])).unwrap()
+        else {
+            panic!("expected merge-kg");
+        };
+        assert_eq!(args.path.as_deref(), Some(".moosedev/kg.nq"));
+        assert!(parse_mode(&argv(&["merge-kg", "O", "A"])).is_err());
+        assert!(parse_mode(&argv(&["merge-kg", "O", "A", "B", "P", "extra"])).is_err());
     }
 
     #[test]

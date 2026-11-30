@@ -21,6 +21,7 @@ pub mod lessons;
 pub mod llm;
 pub mod lsp;
 pub mod mcp;
+pub mod merge_driver;
 pub mod ontology;
 pub mod policy;
 pub mod project;
