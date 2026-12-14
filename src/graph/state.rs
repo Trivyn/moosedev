@@ -61,11 +61,9 @@ pub(crate) const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime
 /// enrichment never takes the proposal lock, and nothing takes the enrichment
 /// lock inside a store transaction. The one inverted edge — the synchronous
 /// export reaching the gate under the export lock — is a try-lock that defers
-/// rather than waits. The ADR memo is invalidated after the enrichment lock is
-/// released: a memo read holds the memo lock and may enrich, so taking the
-/// memo lock under the enrichment lock could deadlock. It must not call
-/// `note_project_write` (recursion into the throttle, which holds the export
-/// lock).
+/// rather than waits. After releasing the enrichment lock, the hook
+/// invalidates the ADR memo and bumps the generation together. It cannot
+/// call `note_project_write` while the throttle holds the export lock.
 ///
 /// Dense (instance) vectors are not refreshed: records pulled at runtime are
 /// found lexically but not by the dense seed channel until the next restart

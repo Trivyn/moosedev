@@ -4,16 +4,20 @@
 //! view for UI/API callers; writing `docs/adr` is intentionally left to the
 //! checked-in script/skill workflow.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
+use anyhow::Context;
 use chrono::{SecondsFormat, Utc};
+use oxigraph::model::Term;
 use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::artifacts::{
-    capitalize, date_only, md_cell, nonempty, not_recorded, required_value, select_rows,
+    capitalize, date_only, md_cell, nonempty, not_recorded, select_solutions, term_text,
 };
 use crate::graph::{AppState, PROJECT_KG_GRAPH_IRI};
 
@@ -21,6 +25,8 @@ pub const INDEX_FILENAME: &str = "0000-index.md";
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AdrGenerationOptions {
+    /// Retained for Rust callers that configured the previous batched reader.
+    /// The bulk reader always takes one graph snapshot.
     pub batch_size: usize,
 }
 
@@ -138,10 +144,6 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn push(&mut self, row: Row) {
-        self.rows.entry(row.rel.clone()).or_default().push(row);
-    }
-
     fn get(&self, rel: &str) -> &[Row] {
         self.rows.get(rel).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -149,23 +151,18 @@ impl Cluster {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct Row {
-    ad: String,
-    rel: String,
     node: String,
     nlabel: String,
     ndesc: String,
 }
 
-/// Generation-keyed memo of the last rendered [`AdrSet`]. Rendering walks
-/// every decision's relationship neighborhood (~40ms per ADR), so the API
-/// routes serve the memoized set until a project-graph write bumps
-/// [`AppState::project_write_generation`] — the same invalidation signal the
-/// LSP diagnostics refresh trusts. A memo of a deterministic function keyed
-/// on the store's own write counter is a derived cache, not a second source
-/// of truth (Constraint 2ba76439 concerns surfaces growing their OWN brains).
+/// Daemon-owned memo for the current project write generation. Publication
+/// and invalidation share a short lock, separate from the single-flight build.
 #[derive(Default)]
 pub struct AdrSetMemo {
-    inner: std::sync::Mutex<Option<(u64, AdrGenerationOptions, std::sync::Arc<AdrSet>)>>,
+    cached: Mutex<Option<(AdrGenerationOptions, Arc<AdrSet>)>>,
+    rebuild: Mutex<()>,
+    http_rebuild: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AdrSetMemo {
@@ -173,46 +170,90 @@ impl AdrSetMemo {
     /// discard the old value. Once this returns, no reader can still obtain a
     /// memo from before the bump.
     pub(crate) fn invalidate(&self, bump_generation: impl FnOnce()) {
-        let mut memo = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut memo = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
         bump_generation();
         *memo = None;
     }
+
+    fn get(&self, options: &AdrGenerationOptions) -> Option<Arc<AdrSet>> {
+        self.cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(cached_options, _)| cached_options == options)
+            .map(|(_, set)| Arc::clone(set))
+    }
+
+    fn get_or_build(
+        &self,
+        options: &AdrGenerationOptions,
+        generation: impl Fn() -> u64,
+        render: impl Fn() -> anyhow::Result<AdrSet>,
+    ) -> anyhow::Result<Arc<AdrSet>> {
+        if let Some(set) = self.get(options) {
+            return Ok(set);
+        }
+        let _rebuild = self.rebuild.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(set) = self.get(options) {
+            return Ok(set);
+        }
+        let mut may_retry = true;
+        loop {
+            let started = Instant::now();
+            let version = generation();
+            let rendered = render();
+            let mut memo = self.cached.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = generation() == version;
+            if !current && may_retry {
+                may_retry = false;
+                continue;
+            }
+            let set = Arc::new(rendered?);
+            // During a sustained write burst, serve the last coherent snapshot
+            // to this caller so the build cannot starve. Only cache a current set.
+            if current {
+                *memo = Some((options.clone(), Arc::clone(&set)));
+            }
+            drop(memo);
+            tracing::debug!(
+                generation = version,
+                adr_files = set.adr_files,
+                elapsed_ms = started.elapsed().as_millis(),
+                cached = current,
+                "rendered ADR set"
+            );
+            return Ok(set);
+        }
+    }
 }
 
-/// [`generate_adr_set`] behind the [`AdrSetMemo`]: warm reads clone the Arc;
-/// a stale or differently-parameterized memo regenerates under the lock
-/// (single-flight — concurrent requests wait rather than each re-rendering).
+/// Read through the daemon's single-flight ADR memo.
 pub fn generate_adr_set_cached(
     state: &AppState,
     options: AdrGenerationOptions,
-) -> anyhow::Result<std::sync::Arc<AdrSet>> {
-    let mut memo = state
-        .adr_memo
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    loop {
-        // Sample only after acquiring the memo lock. A writer may bump the
-        // generation while a reader waits here; reading it beforehand could
-        // make that reader return the old memo after the completed write.
-        let generation = state.project_write_generation();
-        if let Some((cached_generation, cached_options, set)) = memo.as_ref() {
-            if *cached_generation == generation && *cached_options == options {
-                return Ok(set.clone());
-            }
-        }
-        let set = std::sync::Arc::new(generate_adr_set(state, options.clone())?);
-        if state.project_write_generation() != generation {
-            // The graph changed during rendering; retry under the same
-            // single-flight lock rather than publish a set with a stale key.
-            continue;
-        }
-        *memo = Some((generation, options, set.clone()));
+) -> anyhow::Result<Arc<AdrSet>> {
+    state.adr_memo.get_or_build(
+        &options,
+        || state.project_write_generation(),
+        || generate_adr_set(state, options.clone()),
+    )
+}
+
+pub(crate) async fn load_adr_set(state: Arc<AppState>) -> anyhow::Result<Arc<AdrSet>> {
+    let options = AdrGenerationOptions::default();
+    if let Some(set) = state.adr_memo.get(&options) {
         return Ok(set);
     }
+    let rebuild = state.adr_memo.http_rebuild.clone().lock_owned().await;
+    if let Some(set) = state.adr_memo.get(&options) {
+        return Ok(set);
+    }
+    tokio::task::spawn_blocking(move || {
+        // Hold the gate even if the HTTP request is cancelled mid-build.
+        let _rebuild = rebuild;
+        generate_adr_set_cached(&state, options)
+    })
+    .await?
 }
 
 pub fn generate_adr_set(state: &AppState, options: AdrGenerationOptions) -> anyhow::Result<AdrSet> {
@@ -220,13 +261,15 @@ pub fn generate_adr_set(state: &AppState, options: AdrGenerationOptions) -> anyh
         anyhow::bail!("ADR generation batch size must be >= 1");
     }
 
-    let count = count_decisions(state)?;
-    let records = enumerate_records(state)?;
+    let AdrInputs {
+        records,
+        clusters,
+        count,
+    } = read_adr_inputs(state)?;
     let by_iri: HashMap<String, Meta> = records
         .iter()
         .map(|record| (record.iri.clone(), record.clone()))
         .collect();
-    let clusters = fetch_clusters(state, &records, options.batch_size)?;
     let generated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
     if records.is_empty() {
@@ -261,104 +304,132 @@ pub fn generate_adr_set(state: &AppState, options: AdrGenerationOptions) -> anyh
     })
 }
 
-fn count_decisions(state: &AppState) -> anyhow::Result<usize> {
-    let decision_class = state.resolve_class("ArchitecturalDecision")?;
-    let query = format!(
-        r#"
-SELECT (COUNT(?ad) AS ?n) WHERE {{
-  GRAPH <{PROJECT_KG_GRAPH_IRI}> {{ ?ad a <{decision_class}> . }}
-}}
-"#
-    );
-    let rows = select_rows(&state.store, &query)?;
-    rows.first()
-        .and_then(|row| row.get("n"))
-        .unwrap_or(&"0".to_string())
-        .parse()
-        .map_err(|e| anyhow::anyhow!("parse decision count: {e}"))
+struct AdrInputs {
+    records: Vec<Meta>,
+    clusters: HashMap<String, Cluster>,
+    count: usize,
 }
 
-fn enumerate_records(state: &AppState) -> anyhow::Result<Vec<Meta>> {
-    let decision_class = state.resolve_class("ArchitecturalDecision")?;
-    let query = format!(
-        r#"
-SELECT ?ad ?title ?status ?ts ?author WHERE {{
-  GRAPH <{PROJECT_KG_GRAPH_IRI}> {{
-    ?ad a <{decision_class}> .
-    OPTIONAL {{ ?ad <{}> ?title }}
-    OPTIONAL {{ ?ad <{}> ?status }}
-    OPTIONAL {{ ?ad <{}> ?ts }}
-    OPTIONAL {{ ?ad <{}> ?author }}
-  }}
-}} ORDER BY ?ts ?ad
-"#,
-        moose::RDFS_LABEL,
-        state.capture.status,
-        state.capture.timestamp,
-        state.capture.author,
-    );
-    let mut seen_slugs: HashMap<String, usize> = HashMap::new();
-    select_rows(&state.store, &query)?
-        .into_iter()
-        .enumerate()
-        .map(|(idx, row)| {
-            let title = row.get("title").cloned().unwrap_or_default();
-            let base_slug = slugify(&title);
-            let slug_count = seen_slugs.entry(base_slug.clone()).or_insert(0);
-            *slug_count += 1;
-            let slug = if *slug_count == 1 {
-                base_slug
-            } else {
-                format!("{base_slug}-{slug_count}")
-            };
-            Ok(Meta {
-                num: format!("{:04}", idx + 1),
-                iri: required_value(&row, "ad")?,
-                title,
-                status: row.get("status").cloned().unwrap_or_default(),
-                ts: row.get("ts").cloned().unwrap_or_default(),
-                author: row.get("author").cloned().unwrap_or_default(),
-                slug,
-            })
-        })
-        .collect()
+#[derive(Default)]
+struct NodeText {
+    labels: Vec<String>,
+    descriptions: Vec<String>,
 }
 
-fn fetch_clusters(
-    state: &AppState,
-    records: &[Meta],
-    batch_size: usize,
-) -> anyhow::Result<HashMap<String, Cluster>> {
-    let mut clusters: HashMap<String, Cluster> = records
-        .iter()
-        .map(|record| (record.iri.clone(), Cluster::default()))
-        .collect();
+fn read_adr_inputs(state: &AppState) -> anyhow::Result<AdrInputs> {
+    let rows = select_solutions(&state.store, &adr_input_query(state)?)?;
+    let mut records = Vec::new();
+    let mut seen_slugs = HashMap::<String, usize>::new();
+    let mut edges = Vec::new();
+    let mut adr_subjects = HashSet::new();
+    let mut text_by_node = HashMap::<Term, NodeText>::new();
 
-    for batch in records.chunks(batch_size) {
-        let values = batch
-            .iter()
-            .map(|record| format!("<{}>", record.iri))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let query = cluster_query(state, &values)?;
-        for row in select_rows(&state.store, &query)? {
-            let ad = required_value(&row, "ad")?;
-            let rel = required_value(&row, "rel")?;
-            let cluster = clusters.entry(ad.clone()).or_default();
-            cluster.push(Row {
-                ad,
-                rel,
-                node: row.get("node").cloned().unwrap_or_default(),
-                nlabel: row.get("nlabel").cloned().unwrap_or_default(),
-                ndesc: row.get("ndesc").cloned().unwrap_or_default(),
-            });
+    for row in rows {
+        let row = row?;
+        let value = |name: &str| row.get(name).map(term_text).unwrap_or_default();
+        let Some(Term::Literal(kind)) = row.get("kind") else {
+            anyhow::bail!("missing ADR input row kind");
+        };
+        match kind.value() {
+            "metadata" => {
+                let decision = row.get("ad").context("missing ADR subject")?;
+                adr_subjects.insert(decision.clone());
+                let title = value("title");
+                let base_slug = slugify(&title);
+                let count = seen_slugs.entry(base_slug.clone()).or_default();
+                *count += 1;
+                let slug = if *count == 1 {
+                    base_slug
+                } else {
+                    format!("{base_slug}-{count}")
+                };
+                records.push(Meta {
+                    num: format!("{:04}", records.len() + 1),
+                    iri: term_text(decision),
+                    title,
+                    status: value("status"),
+                    ts: value("ts"),
+                    author: value("author"),
+                    slug,
+                });
+            }
+            "edge" => edges.push((
+                value("ad"),
+                value("rel"),
+                row.get("node").context("missing ADR edge target")?.clone(),
+            )),
+            "text" => {
+                let text = text_by_node
+                    .entry(row.get("node").context("missing ADR text subject")?.clone())
+                    .or_default();
+                if value("p") == moose::RDFS_LABEL {
+                    text.labels.push(value("value"));
+                } else {
+                    text.descriptions.push(value("value"));
+                }
+            }
+            _ => anyhow::bail!("unknown ADR input row kind"),
         }
     }
 
-    Ok(clusters)
+    let mut clusters = HashMap::<String, Cluster>::new();
+    let empty = [String::new()];
+    for (decision, relation, node) in edges {
+        let text = text_by_node.get(&node);
+        let labels = text
+            .map(|text| text.labels.as_slice())
+            .filter(|labels| !labels.is_empty())
+            .unwrap_or(&empty);
+        let descriptions = text
+            .map(|text| text.descriptions.as_slice())
+            .filter(|descriptions| !descriptions.is_empty())
+            .unwrap_or(&empty);
+        let node = term_text(&node);
+        let rows = clusters
+            .entry(decision)
+            .or_default()
+            .rows
+            .entry(relation)
+            .or_default();
+        // Match the optional joins for absent or multi-valued node text.
+        for label in labels {
+            for description in descriptions {
+                rows.push(Row {
+                    node: node.clone(),
+                    nlabel: label.clone(),
+                    ndesc: description.clone(),
+                });
+            }
+        }
+    }
+    for decision in &adr_subjects {
+        if let Some(text) = text_by_node
+            .get(decision)
+            .filter(|text| !text.descriptions.is_empty())
+        {
+            let iri = term_text(decision);
+            clusters
+                .entry(iri.clone())
+                .or_default()
+                .rows
+                .entry("hasDescription".to_owned())
+                .or_default()
+                .extend(text.descriptions.iter().map(|description| Row {
+                    node: iri.clone(),
+                    nlabel: String::new(),
+                    ndesc: description.clone(),
+                }));
+        }
+    }
+    Ok(AdrInputs {
+        records,
+        clusters,
+        count: adr_subjects.len(),
+    })
 }
 
-fn cluster_query(state: &AppState, values: &str) -> anyhow::Result<String> {
+fn adr_input_query(state: &AppState) -> anyhow::Result<String> {
+    let decision_class = state.resolve_class("ArchitecturalDecision")?;
     let edge_values = [
         "isMotivatedBy",
         "weighs",
@@ -377,34 +448,42 @@ fn cluster_query(state: &AppState, values: &str) -> anyhow::Result<String> {
     .collect::<anyhow::Result<Vec<_>>>()?
     .join(" ");
     let constrains = state.resolve_object_property("constrains")?;
+    let label = moose::RDFS_LABEL;
+    let description = &state.capture.description;
+
+    // The linked-node OPTIONALs made each VALUES batch expensive on the
+    // deployed Oxigraph version. Read raw edges and node text once, then
+    // join them inside the renderer.
     Ok(format!(
         r#"
-SELECT ?ad ?dir ?rel ?node ?nlabel ?ndesc WHERE {{
+SELECT ?kind ?ad ?title ?status ?ts ?author ?rel ?node ?p ?value WHERE {{
   GRAPH <{PROJECT_KG_GRAPH_IRI}> {{
-    VALUES ?ad {{ {values} }}
     {{
+      ?ad a <{decision_class}> .
+      OPTIONAL {{ ?ad <{label}> ?title }}
+      OPTIONAL {{ ?ad <{}> ?status }}
+      OPTIONAL {{ ?ad <{}> ?ts }}
+      OPTIONAL {{ ?ad <{}> ?author }}
+      BIND("metadata" AS ?kind)
+    }} UNION {{
+      ?ad a <{decision_class}> .
       VALUES (?p ?rel) {{ {edge_values} }}
       ?ad ?p ?node . FILTER(isIRI(?node))
-      BIND("out" AS ?dir)
-      OPTIONAL {{ ?node <{}> ?nlabel }}
-      OPTIONAL {{ ?node <{}> ?ndesc }}
+      BIND("edge" AS ?kind)
     }} UNION {{
+      ?ad a <{decision_class}> .
       ?node <{constrains}> ?ad .
-      BIND("in" AS ?dir) BIND("constrains" AS ?rel)
-      OPTIONAL {{ ?node <{}> ?nlabel }}
-      OPTIONAL {{ ?node <{}> ?ndesc }}
+      BIND("constrains" AS ?rel)
+      BIND("edge" AS ?kind)
     }} UNION {{
-      ?ad <{}> ?ndesc .
-      BIND("self" AS ?dir) BIND("hasDescription" AS ?rel) BIND(?ad AS ?node)
+      VALUES ?p {{ <{label}> <{description}> }}
+      ?node ?p ?value .
+      BIND("text" AS ?kind)
     }}
   }}
-}} ORDER BY ?ad ?dir ?rel
+}} ORDER BY ?kind ?ts ?ad ?rel ?node ?value ?title ?status ?author
 "#,
-        moose::RDFS_LABEL,
-        state.capture.description,
-        moose::RDFS_LABEL,
-        state.capture.description,
-        state.capture.description,
+        state.capture.status, state.capture.timestamp, state.capture.author,
     ))
 }
 
@@ -667,7 +746,9 @@ fn node_bullet(row: &Row) -> String {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::{mpsc, Arc};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn slugify_disambiguates_empty_and_repeated_titles() {
@@ -699,14 +780,16 @@ mod tests {
             slug: "new".to_string(),
         };
         let mut clusters = HashMap::new();
-        let mut old_cluster = Cluster::default();
-        old_cluster.push(Row {
-            ad: old.iri.clone(),
-            rel: "isSupersededBy".to_string(),
-            node: new.iri.clone(),
-            nlabel: String::new(),
-            ndesc: String::new(),
-        });
+        let old_cluster = Cluster {
+            rows: BTreeMap::from([(
+                "isSupersededBy".to_string(),
+                vec![Row {
+                    node: new.iri.clone(),
+                    nlabel: String::new(),
+                    ndesc: String::new(),
+                }],
+            )]),
+        };
         clusters.insert(old.iri.clone(), old_cluster);
         clusters.insert(new.iri.clone(), Cluster::default());
         let by_iri = HashMap::from([(old.iri.clone(), old.clone()), (new.iri.clone(), new)]);
@@ -718,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn project_write_waits_for_memo_lock_and_invalidates_before_returning() {
+    fn project_write_invalidates_an_in_flight_build_without_waiting() {
         let dir = std::env::temp_dir().join(format!(
             "moosedev-adr-lock-race-{}-{}",
             std::process::id(),
@@ -726,35 +809,92 @@ mod tests {
         ));
         let ontology_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ontologies");
         let state = Arc::new(AppState::bootstrap(&dir, &ontology_dir).expect("bootstrap"));
-        let old = generate_adr_set_cached(&state, AdrGenerationOptions::default()).expect("prime");
-
-        let guard = state
-            .adr_memo
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (snapshot_tx, snapshot_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let writer_state = state.clone();
-        let writer = std::thread::spawn(move || {
-            writer_state.note_project_write();
-            done_tx.send(()).expect("announce completed write hook");
+        let builds = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let state = &state;
+            let builds = &builds;
+            let builder = scope.spawn(move || {
+                let options = AdrGenerationOptions::default();
+                state.adr_memo.get_or_build(
+                    &options,
+                    || state.project_write_generation(),
+                    || {
+                        let rendered = generate_adr_set(state, options.clone())?;
+                        if builds.fetch_add(1, Ordering::Relaxed) == 0 {
+                            snapshot_tx.send(()).expect("announce old snapshot");
+                            resume_rx.recv().expect("resume build");
+                        }
+                        Ok(rendered)
+                    },
+                )
+            });
+            snapshot_rx.recv().expect("first snapshot was rendered");
+            scope.spawn(move || {
+                use oxigraph::model::{NamedNode, Quad};
+                let node = |iri: &str| NamedNode::new(iri).unwrap();
+                state
+                    .store
+                    .insert(&Quad::new(
+                        node("urn:test:new-adr"),
+                        node(moose::RDF_TYPE),
+                        node(
+                            state
+                                .resolve_class("ArchitecturalDecision")
+                                .unwrap()
+                                .as_str(),
+                        ),
+                        node(PROJECT_KG_GRAPH_IRI),
+                    ))
+                    .expect("insert ADR");
+                state.note_project_write();
+                done_tx.send(()).expect("announce completed write hook");
+            });
+            let write_completed = done_rx.recv_timeout(Duration::from_secs(5));
+            let waiter = scope
+                .spawn(move || generate_adr_set_cached(state, AdrGenerationOptions::default()));
+            resume_tx.send(()).expect("finish the build");
+            assert!(write_completed.is_ok(), "write waited for the ADR rebuild");
+            let refreshed = builder.join().expect("builder").expect("refreshed set");
+            let shared = waiter.join().expect("waiter").expect("same refreshed set");
+            assert_eq!(refreshed.graph_decisions, 1);
+            assert!(Arc::ptr_eq(&refreshed, &shared));
+            assert_eq!(builds.load(Ordering::Relaxed), 2);
         });
 
-        assert!(
-            done_rx.try_recv().is_err(),
-            "the write hook must synchronize with an in-flight memo read"
-        );
-        drop(guard);
-        writer.join().expect("writer thread");
-        done_rx.recv().expect("write hook completed");
-
-        let refreshed = generate_adr_set_cached(&state, AdrGenerationOptions::default())
-            .expect("cached generation after write");
-        assert!(
-            !Arc::ptr_eq(&old, &refreshed),
-            "no stale memo may survive after note_project_write returns"
-        );
-
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_writes_return_a_snapshot_without_caching_it() {
+        let memo = AdrSetMemo::default();
+        let options = AdrGenerationOptions::default();
+        let generation = std::cell::Cell::new(0);
+        let snapshot = memo
+            .get_or_build(
+                &options,
+                || generation.get(),
+                || {
+                    let version = generation.get();
+                    if version < 3 {
+                        memo.invalidate(|| generation.set(version + 1));
+                    }
+                    Ok(AdrSet {
+                        generated_at: version.to_string(),
+                        graph_decisions: 0,
+                        adr_files: 0,
+                        index_filename: INDEX_FILENAME.to_string(),
+                        index_markdown: String::new(),
+                        adrs: Vec::new(),
+                        warnings: AdrWarnings::default(),
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(generation.get(), 2);
+        assert_eq!(snapshot.generated_at, "1");
+        assert!(memo.get(&options).is_none());
     }
 }

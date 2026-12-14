@@ -1,7 +1,7 @@
 use chrono::{TimeZone, Utc};
 use moosedev::adrs::{generate_adr_set, AdrGenerationOptions, INDEX_FILENAME};
 use moosedev::graph::{self, AppState, RecordInput, SupersedeInput};
-use oxigraph::model::{GraphName, NamedNode, Quad};
+use oxigraph::model::{BlankNode, GraphName, Literal, NamedNode, Quad};
 
 fn ontology_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ontologies")
@@ -124,6 +124,115 @@ fn adr_set_renders_incomplete_records_instead_of_dropping_them() {
 }
 
 #[test]
+fn adr_refresh_reloads_text_on_related_nodes() {
+    let dir = temp_dir("linked-text");
+    let state = AppState::bootstrap(&dir, &ontology_dir()).expect("bootstrap app state");
+    let decision = NamedNode::new(record_decision(
+        &state,
+        "Constrained",
+        "2026-06-25T00:00:00Z",
+    ))
+    .unwrap();
+    let constraint = NamedNode::new("urn:test:constraint").unwrap();
+    let unlabeled_requirement = NamedNode::new("urn:test:unlabeled-requirement").unwrap();
+    let project = NamedNode::new(graph::PROJECT_KG_GRAPH_IRI).unwrap();
+    let description = NamedNode::new(state.capture.description.clone()).unwrap();
+    let label = NamedNode::new(moose::RDFS_LABEL).unwrap();
+    let old_description = Quad::new(
+        constraint.clone(),
+        description.clone(),
+        Literal::new_simple_literal("Original constraint text"),
+        project.clone(),
+    );
+    state
+        .store
+        .extend([
+            Quad::new(
+                constraint.clone(),
+                NamedNode::new(state.resolve_object_property("constrains").unwrap()).unwrap(),
+                decision.clone(),
+                project.clone(),
+            ),
+            Quad::new(
+                constraint.clone(),
+                label.clone(),
+                Literal::new_simple_literal("Constraint label"),
+                project.clone(),
+            ),
+            Quad::new(
+                constraint.clone(),
+                label.clone(),
+                Literal::new_simple_literal("Second label"),
+                project.clone(),
+            ),
+            Quad::new(
+                decision,
+                NamedNode::new(state.resolve_object_property("isMotivatedBy").unwrap()).unwrap(),
+                unlabeled_requirement.clone(),
+                project.clone(),
+            ),
+            Quad::new(
+                unlabeled_requirement.clone(),
+                label.clone(),
+                Literal::new_simple_literal("Other graph label"),
+                NamedNode::new("urn:test:other-graph").unwrap(),
+            ),
+            Quad::new(
+                BlankNode::new(unlabeled_requirement.as_str()).unwrap(),
+                label,
+                Literal::new_simple_literal("Unrelated blank-node label"),
+                project.clone(),
+            ),
+            old_description.clone(),
+        ])
+        .unwrap();
+    state.note_project_write();
+    let options = AdrGenerationOptions::default();
+    let initial = moosedev::adrs::generate_adr_set_cached(&state, options.clone()).unwrap();
+    let markdown = &initial.adrs[0].markdown;
+    assert!(markdown.contains("- `urn:test:unlabeled-requirement`"));
+    assert!(!markdown.contains("Other graph label"));
+    assert!(!markdown.contains("Unrelated blank-node label"));
+    assert!(markdown.contains("Constraint label"));
+    assert!(markdown.contains("Second label"));
+    assert_eq!(markdown.matches("Original constraint text").count(), 2);
+    assert!(initial.warnings.missing_context.is_empty());
+
+    state.store.remove(old_description.as_ref()).unwrap();
+    state
+        .store
+        .insert(&Quad::new(
+            constraint,
+            description,
+            Literal::new_simple_literal("Revised constraint text"),
+            project,
+        ))
+        .unwrap();
+    state.note_project_write();
+    let refreshed = moosedev::adrs::generate_adr_set_cached(&state, options).unwrap();
+    assert!(!refreshed.adrs[0]
+        .markdown
+        .contains("Original constraint text"));
+    assert_eq!(
+        refreshed.summaries()[0]
+            .search_text
+            .matches("Revised constraint text")
+            .count(),
+        2
+    );
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(refreshed.zip_archive().unwrap()))
+        .expect("open ADR archive");
+    let mut archived = String::new();
+    std::io::Read::read_to_string(
+        &mut zip.by_name(&refreshed.adrs[0].filename).unwrap(),
+        &mut archived,
+    )
+    .unwrap();
+    assert_eq!(archived, refreshed.adrs[0].markdown);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn adr_summary_status_for_superseded_record_is_plain_text() {
     let dir = temp_dir("superseded-status");
     let state = AppState::bootstrap(&dir, &ontology_dir()).expect("bootstrap app state");
@@ -179,13 +288,15 @@ fn adr_set_memo_serves_warm_reads_and_invalidates_on_write() {
 
     // A project-graph write bumps the generation → the next read regenerates
     // and the new decision is visible (no staleness window).
-    record_decision(&state, "Second decision", "2026-06-26T12:00:00Z");
+    record_decision(&state, "Backdated decision", "2026-06-24T12:00:00Z");
     state.note_project_write();
     let refreshed =
         moosedev::adrs::generate_adr_set_cached(&state, AdrGenerationOptions::default())
             .expect("regenerate after write");
     assert!(!std::sync::Arc::ptr_eq(&first, &refreshed));
     assert_eq!(refreshed.adrs.len(), 2, "the write is visible immediately");
+    assert_eq!(refreshed.adrs[0].filename, "0001-backdated-decision.md");
+    assert_eq!(refreshed.adrs[1].filename, "0002-first-decision.md");
 
     // Different options never reuse a memo built for other parameters.
     let other =

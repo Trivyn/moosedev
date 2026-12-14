@@ -34,7 +34,7 @@ lsp-types = "0.97"
 
 # Async runtime + server plumbing. stdout is the MCP JSON-RPC channel, so logs
 # (tracing) are routed to stderr in main.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "signal", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Repair common JSON-like output from local LLMs before strict Story schema
