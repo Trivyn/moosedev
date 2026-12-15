@@ -731,8 +731,6 @@ impl AppState {
 
         self.engine_config.chat = Some(ChatConfig {
             session_db_url,
-            session_ttl_days: 7,
-            max_turns: 100,
             salience_decay: 0.7,
             focus_stack_max: 20,
             subgraph_quad_cap: 20_000,

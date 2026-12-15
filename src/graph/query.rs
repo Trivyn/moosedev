@@ -129,9 +129,6 @@ fn render_trace(t: &PipelineTimings) -> String {
         format!("stages executed: {}", t.stages_executed),
         format!("triples walked: {}", t.triples_walked),
     ];
-    if let Some(strategy) = &t.walk_strategy_label {
-        lines.push(format!("walk strategy: {strategy}"));
-    }
     if t.llm_sensors_fired.is_empty() {
         lines.push("LLM sensors fired: none (pure symbolic path)".to_string());
     } else {
