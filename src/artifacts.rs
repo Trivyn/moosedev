@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use oxigraph::model::Term;
-use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+use oxigraph::sparql::{QueryResults, QuerySolutionIter, SparqlEvaluator};
 use oxigraph::store::Store;
 
 use crate::graph::{AppState, PROJECT_KG_GRAPH_IRI};
@@ -144,16 +144,7 @@ pub(crate) fn select_rows(
     store: &Store,
     query: &str,
 ) -> anyhow::Result<Vec<HashMap<String, String>>> {
-    let results = SparqlEvaluator::new()
-        .parse_query(query)
-        .map_err(|e| anyhow::anyhow!("parse query: {e}"))?
-        .on_store(store)
-        .execute()
-        .map_err(|e| anyhow::anyhow!("execute query: {e}"))?;
-
-    let QueryResults::Solutions(solutions) = results else {
-        anyhow::bail!("expected SELECT query results");
-    };
+    let solutions = select_solutions(store, query)?;
     let vars: Vec<String> = solutions
         .variables()
         .iter()
@@ -173,6 +164,23 @@ pub(crate) fn select_rows(
     Ok(rows)
 }
 
+pub(crate) fn select_solutions(
+    store: &Store,
+    query: &str,
+) -> anyhow::Result<QuerySolutionIter<'static>> {
+    let results = SparqlEvaluator::new()
+        .parse_query(query)
+        .map_err(|e| anyhow::anyhow!("parse query: {e}"))?
+        .on_store(store)
+        .execute()
+        .map_err(|e| anyhow::anyhow!("execute query: {e}"))?;
+
+    let QueryResults::Solutions(solutions) = results else {
+        anyhow::bail!("expected SELECT query results");
+    };
+    Ok(solutions)
+}
+
 pub(crate) fn required_value(row: &HashMap<String, String>, key: &str) -> anyhow::Result<String> {
     row.get(key)
         .cloned()
@@ -180,7 +188,7 @@ pub(crate) fn required_value(row: &HashMap<String, String>, key: &str) -> anyhow
         .ok_or_else(|| anyhow::anyhow!("missing required SPARQL binding {key:?}"))
 }
 
-fn term_text(term: &Term) -> String {
+pub(crate) fn term_text(term: &Term) -> String {
     match term {
         Term::NamedNode(node) => node.as_str().to_string(),
         Term::BlankNode(node) => node.as_str().to_string(),
