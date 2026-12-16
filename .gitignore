@@ -87,3 +87,4 @@ __pycache__/
 
 
 .ontocode/
+/.env
