@@ -72,7 +72,7 @@ covers project setup and enabling the code layer + editor integration
 Source builds require Rust 1.89 or newer, Node.js 20, and access to the private MOOSE engine.
 Check out MOOSE as a sibling at `../moose`; MOOSEDev uses it as a path dependency
 and shares its patched `oxigraph` fork. The release workflow currently pins MOOSE
-commit `553b63c109606d11eb7cce2c6d82d438d8827db3` (`v0.29.0`). Use that revision to
+commit `dc995fc9d5ba581cc59df89743abc2fb30feb9b4` (`v0.43.1`). Use that revision to
 reproduce release builds.
 
 ```sh
@@ -103,6 +103,12 @@ across checkouts, set `MOOSEDEV_MODEL_DIR` to a directory that contains
 `models/snowflake-arctic-embed-s/`.
 
 ## Upgrade
+
+MOOSE v0.43.1 automatically upgrades the chat session SQLite database to schema
+v8 when opened. Back up `moose_sessions.db` before upgrading if you may need to
+roll back to an older MOOSEDev release. Project graphs and vector stores need no
+migration, though the updated Oxigraph fork can normalize some date/time lexical
+forms differently. Use the engine ontology files shipped with the new release.
 
 - **Script:** re-run it (optionally with `MOOSEDEV_VERSION`); the symlink is
   repointed to the new version. Because generated `.mcp.json` configs use the bare

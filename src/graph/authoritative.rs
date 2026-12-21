@@ -10,12 +10,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use moose::store_capability::{GraphReader, GraphWriter, Quad, QuadStream, ReadResults};
+use moose::store_capability::{
+    GraphReader, GraphWriter, Quad, QuadStream, ReadResults, SparqlQuery,
+};
 use moose::types::EngineError;
 use oxigraph::model::{
     GraphName, GraphNameRef, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef,
 };
-use oxigraph::sparql::PreparedSparqlQuery;
 use oxigraph::store::Store;
 
 use super::lifecycle::is_hidden_from_authoritative_reads;
@@ -181,7 +182,7 @@ impl<W: GraphWriter> GraphReader for LifecycleFilteredStore<W> {
         GraphReader::quads_for_pattern(&self.view, subject, predicate, object, graph_name)
     }
 
-    fn execute_query(&self, query: PreparedSparqlQuery) -> Result<ReadResults, EngineError> {
+    fn execute_query(&self, query: SparqlQuery) -> Result<ReadResults, EngineError> {
         GraphReader::execute_query(&self.view, query)
     }
 

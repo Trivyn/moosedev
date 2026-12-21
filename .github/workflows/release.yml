@@ -67,7 +67,7 @@ jobs:
           # against the symlink's directory, so a macOS install finds no model
           # even though the tarball contains one. Keep docs/install.md's
           # pinned MOOSE revision in step with this.
-          ref: 553b63c109606d11eb7cce2c6d82d438d8827db3 # v0.29.0
+          ref: dc995fc9d5ba581cc59df89743abc2fb30feb9b4 # v0.43.1
           path: moose
           ssh-key: ${{ secrets.MOOSE_DEPLOY_KEY }}
           # The Arctic-Embed-S weights are git-lfs in that repo

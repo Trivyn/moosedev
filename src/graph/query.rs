@@ -1,4 +1,4 @@
-//! Natural-language query wrapper over MOOSE graph-walk NLQ.
+//! Natural-language query wrapper over MOOSE NLQ.
 //! The public API returns both answer and trace for auditability.
 
 use std::sync::Arc;
@@ -25,8 +25,8 @@ const SCHEMA_QUERY_SPEC_INTERNAL_ERROR: &str =
     "Schema query intent set but no SchemaQuerySpec was attached";
 
 /// Answer a natural-language question over the project KG using MOOSE's
-/// symbolic-first graph-walk pipeline. Returns the answer plus an execution
-/// trace; the LLM sensor fires only at assist levels ≥ Standard.
+/// symbolic-first query pipeline. Returns the answer plus an execution
+/// trace; the LLM sensor fires only at assist levels ≥ Sensor.
 pub async fn query(state: &AppState, nlq: &str) -> anyhow::Result<QueryResult> {
     // Fork the client so token usage is attributed to *this* query only (safe
     // under concurrent backend use), then surface the NLQ model's token cost in
@@ -91,7 +91,7 @@ async fn execute_query(
             "stopped after its {}s time limit; ask a narrower question",
             budget.as_secs()
         ),
-        e => anyhow::anyhow!("graph walk failed: {e}"),
+        e => anyhow::Error::new(e),
     })?;
 
     let trace = render_trace(&output.timings);
@@ -129,9 +129,6 @@ fn render_trace(t: &PipelineTimings) -> String {
         format!("stages executed: {}", t.stages_executed),
         format!("triples walked: {}", t.triples_walked),
     ];
-    if let Some(strategy) = &t.walk_strategy_label {
-        lines.push(format!("walk strategy: {strategy}"));
-    }
     if t.llm_sensors_fired.is_empty() {
         lines.push("LLM sensors fired: none (pure symbolic path)".to_string());
     } else {

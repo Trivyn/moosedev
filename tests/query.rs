@@ -1,5 +1,5 @@
 //! NLQ query path: record a couple of decisions, then query the project KG in
-//! pure-symbolic mode (no LLM) and confirm MOOSE's graph-walk pipeline runs
+//! pure-symbolic mode (no LLM) and confirm MOOSE's query pipeline runs
 //! end-to-end and returns an execution trace. Forcing `PureSymbolic` keeps the
 //! test hermetic — it never reaches out to an LLM endpoint.
 
@@ -126,6 +126,16 @@ async fn query_runs_pure_symbolic_over_recorded_decisions() {
         "trace should show no LLM sensors fired; got:\n{}",
         result.trace
     );
+    for title in [
+        "Adopt rmcp for the MCP transport",
+        "Use the oxigraph on-disk store for the durable KG",
+    ] {
+        assert!(
+            result.answer.contains(title),
+            "missing {title}: {}",
+            result.answer
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
