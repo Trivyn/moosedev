@@ -55,7 +55,7 @@ pub fn base_path(data_dir: &Path) -> PathBuf {
     data_dir.join(BASE_FILE_NAME)
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     format!("{:x}", hasher.finalize())

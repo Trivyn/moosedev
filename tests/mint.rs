@@ -976,7 +976,7 @@ fn retire(state: &AppState, component: &str) {
         component,
         "Moved out of this repository.",
         None,
-        false,
+        graph::RetireMode::Apply { review_token: None },
         "tester",
         Utc::now(),
     )

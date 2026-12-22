@@ -34,6 +34,16 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![Content::text(message.into())])
 }
 
+/// Report a failed write: a stale or conflicting one starts with
+/// [`graph::WriteConflict::CODE`] so clients can recognize it, any other says
+/// what `action` failed.
+fn write_error(action: &str, error: &anyhow::Error) -> CallToolResult {
+    match error.downcast_ref::<graph::WriteConflict>() {
+        Some(conflict) => tool_error(format!("{}: {conflict}", graph::WriteConflict::CODE)),
+        None => tool_error(format!("failed to {action}: {error}")),
+    }
+}
+
 /// Format link suggestions as confirm-ready `relate` lines. Empty when there are
 /// none, so callers can stay silent (honest empty state, invariant #6).
 fn format_suggestions(suggestions: &[graph::LinkSuggestion]) -> String {
@@ -97,6 +107,17 @@ fn format_retire_report(out: &graph::RetireOutcome) -> String {
         lines.push(format!("\n{label} ({}):", out.affected_constraints.len()));
         lines.extend(
             out.affected_constraints
+                .iter()
+                .map(|c| format!("  - \"{}\" ({})", c.title, c.iri)),
+        );
+    }
+    if let (Some((_, name)), false) = (&out.successor, out.successor_constraints.is_empty()) {
+        lines.push(format!(
+            "\nConstraints of \"{name}\" whose reach widens to the moved paths ({}):",
+            out.successor_constraints.len()
+        ));
+        lines.extend(
+            out.successor_constraints
                 .iter()
                 .map(|c| format!("  - \"{}\" ({})", c.title, c.iri)),
         );
@@ -165,9 +186,11 @@ fn format_retire_report(out: &graph::RetireOutcome) -> String {
         }
     }
     if out.dry_run {
-        lines.push(
-            "\nConfirm this with the user, then re-run without `dry_run` to apply it.".to_string(),
-        );
+        lines.push(format!(
+            "\nConfirm this with the user, then re-run without `dry_run` and with this token to \
+             apply exactly this impact.\nreview_token: {}",
+            out.review_token
+        ));
     }
     lines.join("\n")
 }
@@ -672,6 +695,11 @@ pub struct RetireComponentArgs {
     pub into: Option<String>,
     /// Report what would change and write nothing (default false).
     pub dry_run: Option<bool>,
+    /// Optional `review_token` from the dry run the user approved. The write
+    /// then applies only if its impact is unchanged since that preview;
+    /// otherwise nothing is written and the reply starts with "CONFLICT".
+    /// Ignored on a dry run.
+    pub review_token: Option<String>,
     /// Optional RFC3339 timestamp to stamp the rationale with (defaults to now).
     pub timestamp: Option<String>,
     /// Optional author to attribute the retirement to (defaults to the MCP client name).
@@ -685,6 +713,10 @@ pub struct RenameComponentArgs {
     pub component: String,
     /// The new name. Must not belong to another current component.
     pub new_name: String,
+    /// Optional exact name the component is expected to have now. If it was
+    /// renamed in the meantime, nothing is written and the reply starts with
+    /// "CONFLICT".
+    pub expected_name: Option<String>,
 }
 
 /// Arguments for the `unrelate` tool.
@@ -1712,7 +1744,7 @@ impl MooseDevServer {
 
     /// Retire a SystemComponent, optionally merging it into another.
     #[tool(
-        description = "Retire a SystemComponent so it leaves the current working set (listings, dossiers, validation, and `relations` targets). Without `into` it is marked `deprecated`. With `into` (IRI or exact name of the absorbing component) it is merged: its `concerns`/`constrains`/`realizes` links and covered paths move to the other component, which then supersedes it. A merge widens every moved Constraint to all of the absorbing component's files, and a plain retire stops the component's Constraints being delivered, so call with `dry_run: true` first, show the user the affected Constraints, and get one confirmation before the real call; when several components are being retired in one refactor, preview them all and ask once. `rationale` (why) is required and captured as a linked Rationale. Not reversible through a tool. Returns a plain-text report of what changed.",
+        description = "Retire a SystemComponent so it leaves the current working set (listings, dossiers, validation, and `relations` targets). Without `into` it is marked `deprecated`. With `into` (IRI or exact name of the absorbing component) it is merged: its `concerns`/`constrains`/`realizes` links and covered paths move to the other component, which then supersedes it. A merge widens every moved Constraint to all of the absorbing component's files and that component's own Constraints to the moved paths, and a plain retire stops the component's Constraints being delivered, so call with `dry_run: true` first, show the user the affected Constraints, get one confirmation, and pass the dry run's `review_token` in the real call; a reply starting with CONFLICT means the impact changed and nothing was written, so preview and confirm again. When several components are being retired in one refactor, preview them all and ask once; one merge changes the impact of the next into the same component, so preview that next one again before applying it, and go back to the user only if it shows something they have not approved. `rationale` (why) is required and captured as a linked Rationale. Not reversible through a tool. Returns a plain-text report of what changed.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1744,21 +1776,26 @@ impl MooseDevServer {
                  the component without a successor",
             ));
         }
-        let dry_run = args.dry_run.unwrap_or(false);
+        let review_token = args.review_token.as_deref().map(str::trim);
+        if review_token.is_some_and(str::is_empty) {
+            // Never let a client that meant to guard the write go unguarded.
+            return Ok(tool_error(
+                "`review_token` must be the token of the approved dry run; omit it to write \
+                 without the check",
+            ));
+        }
+        let mode = if args.dry_run.unwrap_or(false) {
+            graph::RetireMode::DryRun
+        } else {
+            graph::RetireMode::Apply { review_token }
+        };
         let agent = resolve_author(&args.author, &context);
         let now = match resolve_when(&args.timestamp) {
             Ok(t) => t,
             Err(msg) => return Ok(tool_error(msg)),
         };
-        match graph::retire_component(
-            &self.state,
-            &component,
-            &rationale,
-            into,
-            dry_run,
-            &agent,
-            now,
-        ) {
+        match graph::retire_component(&self.state, &component, &rationale, into, mode, &agent, now)
+        {
             Ok(out) => {
                 if !out.dry_run {
                     if let Some(rationale_iri) = &out.rationale_iri {
@@ -1779,13 +1816,13 @@ impl MooseDevServer {
                 }
                 Ok(tool_ok(format_retire_report(&out)))
             }
-            Err(e) => Ok(tool_error(format!("failed to retire component: {e}"))),
+            Err(e) => Ok(write_error("retire component", &e)),
         }
     }
 
     /// Rename a SystemComponent in place.
     #[tool(
-        description = "Rename a SystemComponent in place, keeping its IRI and every link. Use it when a component's scope changed and its name no longer fits. Refused if another current component already has that name. Idempotent: renaming to the current name is reported, not an error. Returns the old and new name and the IRI.",
+        description = "Rename a SystemComponent in place, keeping its IRI and every link. Use it when a component's scope changed and its name no longer fits. Refused if another current component already has that name. Pass `expected_name` to rename only if nobody else has renamed it since you read it; a reply starting with CONFLICT means someone did and nothing was written. Idempotent: renaming to the current name is reported, not an error. Returns the old and new name and the IRI.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1802,7 +1839,14 @@ impl MooseDevServer {
         if component.is_empty() || new_name.is_empty() {
             return Ok(tool_error("`component` and `new_name` must not be empty"));
         }
-        match graph::rename_component(&self.state, &component, &new_name) {
+        let expected_name = args.expected_name.as_deref().map(str::trim);
+        if expected_name.is_some_and(str::is_empty) {
+            return Ok(tool_error(
+                "`expected_name` must be the component's current name; omit it to rename without \
+                 the check",
+            ));
+        }
+        match graph::rename_component(&self.state, &component, &new_name, expected_name) {
             Ok(out) if out.changed => {
                 self.state.note_project_write();
                 Ok(tool_ok(format!(
@@ -1814,7 +1858,7 @@ impl MooseDevServer {
                 "\"{}\" ({}) already has that name; nothing changed",
                 out.old_name, out.component_iri
             ))),
-            Err(e) => Ok(tool_error(format!("failed to rename component: {e}"))),
+            Err(e) => Ok(write_error("rename component", &e)),
         }
     }
 

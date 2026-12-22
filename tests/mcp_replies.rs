@@ -823,3 +823,93 @@ async fn rename_component_reply_states_old_and_new_name() {
     assert_eq!(clash.is_error, Some(true));
     f.finish().await;
 }
+
+fn review_token(reply: &str) -> String {
+    reply
+        .lines()
+        .find_map(|line| line.strip_prefix("review_token: "))
+        .unwrap_or_else(|| panic!("no review_token in: {reply}"))
+        .to_string()
+}
+
+/// Issue #85 replayed with two sessions on one backend: a Constraint recorded
+/// by the second between the first's preview and its merge.
+#[tokio::test]
+async fn a_merge_reviewed_before_another_client_wrote_is_a_conflict() {
+    let f = lifecycle_fixture("retire-reviewed").await;
+    let other = connect_client(&runtime::socket_path_for(&f.data_dir)).await;
+    let preview = json!({"component": f.a, "into": f.b, "rationale": "trial", "dry_run": true});
+    let first = call_raw(&f.client, "retire_component", preview.clone()).await;
+    let token = review_token(response_text(&first));
+
+    let recorded = call_raw(
+        &other,
+        "record_important_decision",
+        json!({"kind": "Constraint", "title": "C2", "description": "Added meanwhile.",
+               "relations": [{"predicate": "constrains", "target": f.a}]}),
+    )
+    .await;
+    assert_ne!(
+        recorded.is_error,
+        Some(true),
+        "{}",
+        response_text(&recorded)
+    );
+
+    let export = || {
+        moosedev::export::export_canonical_project(&f.state.store)
+            .unwrap()
+            .text
+    };
+    let before = export();
+    let apply = |token: &str| {
+        json!({"component": f.a, "into": f.b, "rationale": "trial", "dry_run": false,
+               "review_token": token})
+    };
+    let refused = call_raw(&f.client, "retire_component", apply(&token)).await;
+    assert_eq!(refused.is_error, Some(true));
+    let text = response_text(&refused);
+    assert!(text.starts_with("CONFLICT: "), "{text}");
+    assert!(text.contains("dry_run"), "{text}");
+    assert_eq!(export(), before, "a refusal must not write");
+
+    // A blank token is a client bug, never an unguarded write.
+    let blank = call_raw(&f.client, "retire_component", apply("  ")).await;
+    assert_eq!(blank.is_error, Some(true));
+    assert_eq!(export(), before);
+
+    let second = call_raw(&f.client, "retire_component", preview).await;
+    let text = response_text(&second);
+    assert!(text.contains("\"C2\""), "{text}");
+    let applied = call_raw(&f.client, "retire_component", apply(&review_token(text))).await;
+    let text = response_text(&applied);
+    assert!(text.starts_with("Merged"), "{text}");
+    assert!(!text.contains("review_token"), "{text}");
+    other.cancel().await.ok();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn a_rename_expecting_a_name_another_client_replaced_is_a_conflict() {
+    let f = lifecycle_fixture("rename-expected").await;
+    let other = connect_client(&runtime::socket_path_for(&f.data_dir)).await;
+    let rename = |name: &str, expected: &str| json!({"component": f.a, "new_name": name, "expected_name": expected});
+    let theirs = call_raw(&other, "rename_component", rename("intake", "ingest files")).await;
+    assert!(
+        response_text(&theirs).starts_with("Renamed"),
+        "{}",
+        response_text(&theirs)
+    );
+    for expected in ["ingest files", " "] {
+        let mine = call_raw(&f.client, "rename_component", rename("stage 1", expected)).await;
+        assert_eq!(mine.is_error, Some(true));
+        let text = response_text(&mine);
+        assert_eq!(text.starts_with("CONFLICT: "), expected != " ", "{text}");
+    }
+    assert!(moosedev::graph::load_components(&f.state)
+        .unwrap()
+        .iter()
+        .any(|c| c.name == "intake"));
+    other.cancel().await.ok();
+    f.finish().await;
+}

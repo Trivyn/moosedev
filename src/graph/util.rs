@@ -137,3 +137,22 @@ pub(crate) fn unique_classes(classes: impl IntoIterator<Item = String>) -> Vec<S
 pub(crate) fn local_name(iri: &str) -> &str {
     iri.rsplit(['/', '#']).next().unwrap_or(iri)
 }
+
+/// A guarded write was refused because the graph no longer matches what the
+/// caller based it on. Nothing was written. Kept as a type so a tool can report
+/// it recognizably (see [`WriteConflict::CODE`]) instead of as a generic error.
+#[derive(Debug)]
+pub struct WriteConflict(pub(crate) String);
+
+impl WriteConflict {
+    /// Fixed first word of a conflict reply, for clients to match on.
+    pub const CODE: &'static str = "CONFLICT";
+}
+
+impl std::fmt::Display for WriteConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WriteConflict {}

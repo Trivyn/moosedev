@@ -30,6 +30,8 @@ const COMPONENT_NAME: &str = "https://trivyn.io/ontologies/software/architecture
 const SYSTEM_COMPONENT: &str = "https://trivyn.io/ontologies/software/architecture#SystemComponent";
 /// Software-engineering `dependsOn`: an edge a merge does not move.
 const DEPENDS_ON: &str = "https://trivyn.io/ontologies/software/engineering#dependsOn";
+/// Write without a review token, as callers that predate it do.
+const UNGUARDED: graph::RetireMode<'static> = graph::RetireMode::Apply { review_token: None };
 const PUBLIC_SYMBOL: &str = "rust-analyzer cargo moosedev 0.6.3 runtime/build_server().";
 
 fn data_dir(name: &str) -> std::path::PathBuf {
@@ -333,7 +335,11 @@ fn merge(f: &MergeFixture, dry_run: bool) -> RetireOutcome {
         "Ingest Files",
         "The ingest files are one stage of the pipeline.",
         Some("pipeline"),
-        dry_run,
+        if dry_run {
+            graph::RetireMode::DryRun
+        } else {
+            UNGUARDED
+        },
         "tester",
         Utc::now(),
     )
@@ -378,7 +384,7 @@ fn plain_retire_deprecates_and_leaves_the_current_set() {
         &a,
         "Ingest moved out of this repository.",
         None,
-        false,
+        UNGUARDED,
         "tester",
         Utc::now(),
     )
@@ -657,7 +663,7 @@ fn refusals_write_nothing() {
         &gone,
         "Gone.",
         Some(&b),
-        false,
+        UNGUARDED,
         "tester",
         Utc::now(),
     )
@@ -670,7 +676,7 @@ fn refusals_write_nothing() {
             component,
             rationale,
             into,
-            false,
+            UNGUARDED,
             "tester",
             Utc::now(),
         )
@@ -695,8 +701,16 @@ fn refusals_write_nothing() {
     let empty = refuse(&a, "   ", None);
     assert!(empty.contains("rationale"), "{empty}");
     // Even a dry run refuses what the write would.
-    let err = graph::retire_component(&state, &a, "Self.", Some(&a), true, "tester", Utc::now())
-        .expect_err("dry run refuses too");
+    let err = graph::retire_component(
+        &state,
+        &a,
+        "Self.",
+        Some(&a),
+        graph::RetireMode::DryRun,
+        "tester",
+        Utc::now(),
+    )
+    .expect_err("dry run refuses too");
     assert!(err.to_string().contains("into itself"));
 
     // Path coverage on a retired component names its successor.
@@ -711,13 +725,238 @@ fn refusals_write_nothing() {
     assert_eq!(project_dump(&state), before);
 }
 
+fn merge_reviewed(f: &MergeFixture, review_token: &str) -> anyhow::Result<RetireOutcome> {
+    graph::retire_component(
+        &f.state,
+        &f.a,
+        "The ingest files are one stage of the pipeline.",
+        Some(&f.b),
+        graph::RetireMode::Apply {
+            review_token: Some(review_token),
+        },
+        "tester",
+        Utc::now(),
+    )
+}
+
+fn assert_conflict(error: &anyhow::Error) {
+    assert!(
+        error.downcast_ref::<graph::WriteConflict>().is_some(),
+        "expected a WriteConflict, got: {error:#}"
+    );
+}
+
+/// Issue #85: the preview's token stops matching when, and only when, the
+/// impact it reported changes; a refusal leaves the graph as it was.
+#[test]
+fn a_reviewed_merge_applies_only_the_impact_that_was_previewed() {
+    type Change = fn(&MergeFixture);
+    let changes: [(&str, Change); 9] = [
+        ("new constraint on the retired component", |f| {
+            let c = record(&f.state, "Constraint", "Late limit");
+            graph::relate(&f.state, &c, "constrains", &f.a).unwrap();
+        }),
+        ("new constraint on the successor", |f| {
+            let c = record(&f.state, "Constraint", "Late pipeline limit");
+            graph::relate(&f.state, &c, "concerns", &f.b).unwrap();
+        }),
+        ("constraint text", |f| {
+            f.state
+                .store
+                .insert(&Quad::new(
+                    NamedNode::new(&f.constrain_constraint).unwrap(),
+                    NamedNode::new(&f.state.capture.description).unwrap(),
+                    oxigraph::model::Literal::new_simple_literal("Now much stricter."),
+                    GraphName::NamedNode(NamedNode::new(PROJECT_KG_GRAPH_IRI).unwrap()),
+                ))
+                .unwrap();
+        }),
+        ("constraint retracted", |f| {
+            graph::retract_decision(
+                &f.state,
+                &f.constrain_constraint,
+                "No longer a limit.",
+                "tester",
+                Utc::now(),
+            )
+            .unwrap();
+        }),
+        ("constraint unlinked", |f| {
+            graph::unrelate(&f.state, &f.concern_constraint, "concerns", &f.a).unwrap();
+        }),
+        ("path on the retired component", |f| {
+            graph::declare_component_paths(&f.state, &f.a, &["late/".to_string()]).unwrap();
+        }),
+        ("path on the successor", |f| {
+            graph::declare_component_paths(&f.state, &f.b, &["late/".to_string()]).unwrap();
+        }),
+        ("successor renamed", |f| {
+            graph::rename_component(&f.state, &f.b, "data pipeline", None).unwrap();
+        }),
+        ("successor retired", |f| {
+            graph::retire_component(
+                &f.state,
+                &f.b,
+                "Gone.",
+                None,
+                UNGUARDED,
+                "tester",
+                Utc::now(),
+            )
+            .unwrap();
+        }),
+    ];
+    for (index, (what, change)) in changes.into_iter().enumerate() {
+        let f = merge_fixture(&format!("reviewed-{index}"));
+        let token = merge(&f, true).review_token;
+        change(&f);
+        let before = project_dump(&f.state);
+        let error = merge_reviewed(&f, &token).expect_err(what);
+        assert_conflict(&error);
+        assert_eq!(project_dump(&f.state), before, "{what}: a refusal wrote");
+        if what == "successor retired" {
+            continue; // nothing left to merge into
+        }
+        let fresh = graph::retire_component(
+            &f.state,
+            &f.a,
+            "Preview again.",
+            Some(&f.b),
+            graph::RetireMode::DryRun,
+            "tester",
+            Utc::now(),
+        )
+        .unwrap()
+        .review_token;
+        assert_ne!(fresh, token, "{what}");
+        merge_reviewed(&f, &fresh).unwrap_or_else(|e| panic!("{what}: re-preview: {e:#}"));
+    }
+}
+
+#[test]
+fn an_unchanged_preview_still_applies_after_reads_and_unrelated_writes() {
+    let f = merge_fixture("reviewed-unchanged");
+    let inferred_inverse = |f: &MergeFixture| {
+        has_edge(
+            &f.state,
+            &f.a,
+            &predicate(&f.state, "isConcernedBy"),
+            &f.decision,
+        )
+    };
+    // Preview while nothing is inferred, then let a read materialize the
+    // inverses, as any query between the two calls would.
+    moosedev::provenance::clear_reasoner_inferences(&f.state.store, PROJECT_KG_GRAPH_IRI).unwrap();
+    assert!(!inferred_inverse(&f));
+    let token = merge(&f, true).review_token;
+    let unrelated = record(&f.state, "Constraint", "Storage limit");
+    graph::relate(&f.state, &unrelated, "constrains", &f.storage).unwrap();
+    f.state.mark_inferred_stale();
+    f.state.ensure_enriched();
+    assert!(inferred_inverse(&f));
+
+    let out = merge_reviewed(&f, &token).expect("unchanged impact applies");
+    assert!(!out.dry_run && out.rationale_iri.is_some());
+    // The component is gone now, so replaying the token is a conflict too.
+    let before = project_dump(&f.state);
+    let error = merge_reviewed(&f, &token).expect_err("already merged");
+    assert_conflict(&error);
+    assert!(error.to_string().contains("merged into"), "{error}");
+    assert_eq!(project_dump(&f.state), before);
+}
+
+/// A token names the operation as well: one from a merge does not approve a
+/// plain retirement, whose Constraints stop being delivered instead.
+#[test]
+fn a_merge_token_does_not_approve_a_plain_retire() {
+    let f = merge_fixture("reviewed-mode");
+    let token = merge(&f, true).review_token;
+    let retire =
+        |mode| graph::retire_component(&f.state, &f.a, "Gone.", None, mode, "tester", Utc::now());
+    let before = project_dump(&f.state);
+    let error = retire(graph::RetireMode::Apply {
+        review_token: Some(&token),
+    })
+    .expect_err("different operation");
+    assert_conflict(&error);
+    assert_eq!(project_dump(&f.state), before);
+    let own = retire(graph::RetireMode::DryRun).unwrap().review_token;
+    let out = retire(graph::RetireMode::Apply {
+        review_token: Some(&own),
+    })
+    .unwrap();
+    assert_eq!(out.status, "deprecated");
+}
+
+/// A merge widens in both directions: the successor's own Constraints start to
+/// govern the paths it gains, unless it covered them already.
+#[test]
+fn a_merge_reports_the_successors_constraints_that_reach_new_paths() {
+    let state = bootstrap("successor-constraints");
+    let a = component(&state, "ingest files", &["src/ingest/"]);
+    let b = component(&state, "pipeline", &["lib/"]);
+    let own = record(&state, "Constraint", "Pipeline limit");
+    graph::relate(&state, &own, "constrains", &b).unwrap();
+    let shared = record(&state, "Constraint", "Shared limit");
+    graph::relate(&state, &shared, "constrains", &a).unwrap();
+    graph::relate(&state, &shared, "constrains", &b).unwrap();
+    let preview = |into: Option<&str>| {
+        graph::retire_component(
+            &state,
+            &a,
+            "Folded in.",
+            into,
+            graph::RetireMode::DryRun,
+            "tester",
+            Utc::now(),
+        )
+        .unwrap()
+    };
+    let out = preview(Some(&b));
+    assert_eq!(titles(&out.affected_constraints), vec!["Shared limit"]);
+    assert_eq!(titles(&out.successor_constraints), vec!["Pipeline limit"]);
+    assert!(preview(None).successor_constraints.is_empty());
+
+    // `src/` already covers `src/ingest/`: nothing new reaches those files.
+    graph::declare_component_paths(&state, &b, &["src/".to_string()]).unwrap();
+    assert!(preview(Some(&b)).successor_constraints.is_empty());
+}
+
+#[test]
+fn a_rename_expecting_a_replaced_name_is_refused() {
+    let state = bootstrap("rename-expected");
+    let a = component(&state, "ingest files", &["src/"]);
+    graph::rename_component(&state, &a, "ingest stage", Some("ingest files")).unwrap();
+    let before = project_dump(&state);
+    let error = graph::rename_component(&state, &a, "intake", Some("ingest files"))
+        .expect_err("renamed since");
+    assert_conflict(&error);
+    assert!(error.to_string().contains("ingest stage"), "{error}");
+    // Addressed by the name it no longer has, it is the same stale view.
+    let error = graph::rename_component(&state, "ingest files", "intake", Some("ingest files"))
+        .expect_err("renamed since");
+    assert_conflict(&error);
+    // A retry whose first reply was lost finds the work done.
+    let retry = graph::rename_component(&state, &a, "ingest stage", Some("ingest files")).unwrap();
+    assert!(!retry.changed);
+    assert_eq!(project_dump(&state), before);
+    // Without an expectation the errors and the behavior are the old ones.
+    let error = graph::rename_component(&state, "ingest files", "intake", None).unwrap_err();
+    assert!(error.downcast_ref::<graph::WriteConflict>().is_none());
+    assert!(
+        graph::rename_component(&state, &a, "intake", None)
+            .unwrap()
+            .changed
+    );
+}
+
 #[test]
 fn rename_keeps_the_iri_and_refuses_a_clash() {
     let state = bootstrap("rename");
     let a = component(&state, "ingest files", &["src/"]);
     let b = component(&state, "pipeline", &["lib/"]);
 
-    let out = graph::rename_component(&state, "Pipeline", "  data pipeline ").unwrap();
+    let out = graph::rename_component(&state, "Pipeline", "  data pipeline ", None).unwrap();
     assert_eq!(out.component_iri, b);
     assert_eq!(out.old_name, "pipeline");
     assert_eq!(out.new_name, "data pipeline");
@@ -733,13 +972,13 @@ fn rename_keeps_the_iri_and_refuses_a_clash() {
     assert_eq!(declared.component_iri, b);
 
     let before = project_dump(&state);
-    let same = graph::rename_component(&state, &b, "data pipeline").unwrap();
+    let same = graph::rename_component(&state, &b, "data pipeline", None).unwrap();
     assert!(!same.changed);
-    let err = graph::rename_component(&state, &b, "INGEST FILES")
+    let err = graph::rename_component(&state, &b, "INGEST FILES", None)
         .expect_err("clash")
         .to_string();
     assert!(err.contains(&a), "{err}");
-    assert!(graph::rename_component(&state, &b, "  ").is_err());
+    assert!(graph::rename_component(&state, &b, "  ", None).is_err());
     assert_eq!(project_dump(&state), before);
 
     // A retired component's name is free; a current one then wins resolution
@@ -749,13 +988,13 @@ fn rename_keeps_the_iri_and_refuses_a_clash() {
         &a,
         "Folded in.",
         Some(&b),
-        false,
+        UNGUARDED,
         "tester",
         Utc::now(),
     )
     .unwrap();
-    assert!(graph::rename_component(&state, &a, "anything").is_err());
-    graph::rename_component(&state, &b, "ingest files").unwrap();
+    assert!(graph::rename_component(&state, &a, "anything", None).is_err());
+    graph::rename_component(&state, &b, "ingest files", None).unwrap();
     let declared =
         graph::declare_component_paths(&state, "ingest files", &["more/".to_string()]).unwrap();
     assert_eq!(declared.component_iri, b);
@@ -829,7 +1068,7 @@ fn relate_and_capture_keep_component_lifecycle_edges_closed() {
         &a,
         "Folded in.",
         Some(&b),
-        false,
+        UNGUARDED,
         "tester",
         Utc::now(),
     )
@@ -1061,7 +1300,7 @@ fn stories_still_know_a_retired_component_but_never_offer_it_as_current() {
         &a,
         "Folded in.",
         Some(&b),
-        false,
+        UNGUARDED,
         "tester",
         Utc::now(),
     )
