@@ -37,6 +37,8 @@ const CAPTURE_DESCRIPTION_LOCAL: &str = "hasDescription";
 const CAPTURE_STATUS_LOCAL: &str = "hasLifecycleStatus";
 const CAPTURE_AUTHOR_LOCAL: &str = "hasAuthor";
 const CAPTURE_TIMESTAMP_LOCAL: &str = "hasTimestamp";
+const CAPTURE_IDEMPOTENCY_KEY_LOCAL: &str = "hasIdempotencyKey";
+const CAPTURE_REQUEST_HASH_LOCAL: &str = "hasRequestHash";
 pub(crate) const LABEL_PROPERTY_LOCAL: &str = "labelProperty";
 pub(crate) const DEFAULT_LIFECYCLE_STATUS: &str = "accepted";
 pub(crate) const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -157,9 +159,17 @@ pub struct CapturePredicates {
     pub status: String,
     pub author: String,
     pub timestamp: String,
+    pub idempotency_key: String,
+    pub request_hash: String,
 }
 
 impl CapturePredicates {
+    /// Whether `predicate` identifies the creating request rather than saying
+    /// anything about the project. Readers that list every property skip these.
+    pub(crate) fn is_request_identity(&self, predicate: &str) -> bool {
+        predicate == self.idempotency_key || predicate == self.request_hash
+    }
+
     fn resolve(vocab: &CompactVocabulary) -> anyhow::Result<Self> {
         Ok(Self {
             title: datatype_property_iri(vocab, CAPTURE_TITLE_LOCAL)?,
@@ -167,6 +177,8 @@ impl CapturePredicates {
             status: datatype_property_iri(vocab, CAPTURE_STATUS_LOCAL)?,
             author: datatype_property_iri(vocab, CAPTURE_AUTHOR_LOCAL)?,
             timestamp: datatype_property_iri(vocab, CAPTURE_TIMESTAMP_LOCAL)?,
+            idempotency_key: datatype_property_iri(vocab, CAPTURE_IDEMPOTENCY_KEY_LOCAL)?,
+            request_hash: datatype_property_iri(vocab, CAPTURE_REQUEST_HASH_LOCAL)?,
         })
     }
 }

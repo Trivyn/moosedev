@@ -527,7 +527,10 @@ pub(super) fn story_section_kind(
     }
 }
 
-fn story_entity_detail(state: &AppState, iri: &str) -> anyhow::Result<Option<StoryEvidenceDetail>> {
+pub(super) fn story_entity_detail(
+    state: &AppState,
+    iri: &str,
+) -> anyhow::Result<Option<StoryEvidenceDetail>> {
     let Some((title, kind)) = story_entity_identity(state, iri)? else {
         return Ok(None);
     };
@@ -559,6 +562,7 @@ fn story_entity_detail(state: &AppState, iri: &str) -> anyhow::Result<Option<Sto
                     });
                 }
             }
+            Term::Literal(_) if state.capture.is_request_identity(quad.predicate.as_str()) => {}
             Term::Literal(literal) => properties.push(StoryLiteralProperty {
                 predicate: quad.predicate.as_str().to_string(),
                 label: local_name(quad.predicate.as_str()).to_string(),

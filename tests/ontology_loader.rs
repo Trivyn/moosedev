@@ -58,6 +58,8 @@ fn loads_ontologies_and_extracts_domain_vocabularies() {
         "hasLifecycleStatus",
         "hasAuthor",
         "hasTimestamp",
+        "hasIdempotencyKey",
+        "hasRequestHash",
     ] {
         assert!(
             dt_locals.contains(&expected),

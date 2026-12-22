@@ -1,19 +1,23 @@
 //! Typed record capture and inline relation assertion.
 //! The write path stays atomic: relation legality is checked before any record is persisted.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use moose::kg::{
     assert_instance, AssertionLiteral, DatatypeAssertion, InstanceAssertion, ObjectAssertion,
 };
-use oxigraph::model::{GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, Quad, Term};
+use oxigraph::model::{
+    GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad, Term,
+};
 use oxigraph::store::Store;
 
-use super::context::{resolve_instance_exact_all, resolve_record_exact_all};
+use super::context::{first_literal, resolve_instance_exact_all, resolve_record_exact_all};
 use super::relations::{validate_relation_for_subject_types, EdgeDirection};
 use super::state::{
     AppState, CapturePredicates, DEFAULT_LIFECYCLE_STATUS, LABEL_PROPERTY_LOCAL, XSD_DATETIME,
 };
-use super::util::{is_subclass_of, local_name, mint_instance_iri};
+use super::util::{is_subclass_of, local_name, mint_instance_iri, WriteConflict};
 use super::PROJECT_KG_GRAPH_IRI;
 
 /// A validated knowledge item to record: a resolved class plus its literal
@@ -276,6 +280,183 @@ pub fn record_decision_with_cluster(
     // Relation targets are resolved and validated under the same lock that
     // covers the write (see `record_instance_with_relation_args`).
     let _guard = state.lock_proposal_writes()?;
+    record_decision_with_cluster_unlocked(state, input, relations, cluster, author, when)
+}
+
+/// Identifies one creation request, so a repeat of it finds the record the
+/// first one made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestIdentity {
+    /// Chosen by the caller; unique across the project.
+    pub key: String,
+    /// Digest of the request as sent, to tell a repeat from a reused key.
+    pub hash: String,
+}
+
+/// What [`record_decision_once`] did.
+#[derive(Debug, Clone)]
+pub enum RecordedOnce {
+    Created(RecordOutcome, Vec<MintedClusterNode>),
+    /// An earlier identical request made this record. Nothing was written.
+    Existing(ExistingRecord),
+}
+
+/// The record an earlier request created, as it stands now.
+#[derive(Debug, Clone)]
+pub struct ExistingRecord {
+    pub iri: String,
+    pub status: Option<String>,
+    /// Its asserted links, cluster nodes included.
+    pub links: Vec<AppliedEdge>,
+    /// The record that replaced it, when it has been superseded.
+    pub successor: Option<String>,
+}
+
+/// [`record_decision_with_cluster`], at most once per `request.key` (issue #86).
+///
+/// The key and request hash are stored on the record by the transaction that
+/// creates it, so they survive a restart and travel with the canonical export.
+/// The lookup runs under the lock that covers the write, which also settles
+/// simultaneous submits, and before relation targets are resolved: a repeat must
+/// find its record even if a target has since been renamed or retired. Reusing a
+/// key for a different request fails with [`WriteConflict`].
+pub fn record_decision_once(
+    state: &AppState,
+    input: &RecordInput,
+    relations: &[(String, String)],
+    cluster: &[ClusterSlot<'_>],
+    author: &str,
+    when: DateTime<Utc>,
+    request: &RequestIdentity,
+) -> anyhow::Result<RecordedOnce> {
+    let _guard = state.lock_proposal_writes()?;
+    if let Some(existing) = find_by_request(state, request)? {
+        return Ok(RecordedOnce::Existing(existing));
+    }
+    let mut properties = input.properties.clone();
+    properties.push((state.capture.idempotency_key.clone(), request.key.clone()));
+    properties.push((state.capture.request_hash.clone(), request.hash.clone()));
+    let input = RecordInput {
+        class_iri: input.class_iri.clone(),
+        class_local: input.class_local.clone(),
+        properties,
+    };
+    let (outcome, minted) =
+        record_decision_with_cluster_unlocked(state, &input, relations, cluster, author, when)?;
+    Ok(RecordedOnce::Created(outcome, minted))
+}
+
+fn find_by_request(
+    state: &AppState,
+    request: &RequestIdentity,
+) -> anyhow::Result<Option<ExistingRecord>> {
+    let key = Literal::new_simple_literal(&request.key);
+    let mut iris = state
+        .store
+        .quads_for_pattern(
+            None,
+            Some(NamedNodeRef::new(&state.capture.idempotency_key)?),
+            Some(key.as_ref().into()),
+            Some(GraphNameRef::NamedNode(NamedNodeRef::new(
+                PROJECT_KG_GRAPH_IRI,
+            )?)),
+        )
+        .filter_map(|quad| match quad {
+            Ok(quad) => match quad.subject {
+                NamedOrBlankNode::NamedNode(subject) => Some(Ok(subject.into_string())),
+                NamedOrBlankNode::BlankNode(_) => None,
+            },
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    iris.sort();
+    let iri = match iris.as_slice() {
+        [] => return Ok(None),
+        [iri] => iri.clone(),
+        // Two branches each used the key before they were merged.
+        many => {
+            return Err(WriteConflict(format!(
+                "nothing was written: idempotency_key {:?} is on {} records ({}), most likely \
+                 from a Git merge. If you are retrying, your record is one of these; use its IRI. \
+                 Use a new key only for a new record.",
+                request.key,
+                many.len(),
+                many.join(", ")
+            ))
+            .into())
+        }
+    };
+    if first_literal(&state.store, &iri, &state.capture.request_hash).as_deref()
+        != Some(request.hash.as_str())
+    {
+        return Err(WriteConflict(format!(
+            "nothing was written: idempotency_key {:?} already created {iri} from a different \
+             request. Repeat that request unchanged to get its record, or use a new key for a \
+             new record.",
+            request.key
+        ))
+        .into());
+    }
+    let subject = NamedNode::new(&iri)?;
+    let inferred: HashSet<Quad> =
+        crate::provenance::reasoner_inferred_data_quads(&state.store, PROJECT_KG_GRAPH_IRI)?
+            .into_iter()
+            .collect();
+    // `isSupersededBy` is what became of the record; `successor` reports it.
+    let links = super::lifecycle::outgoing_edges(state, &subject, |quad, local| {
+        local != "isSupersededBy" && !inferred.contains(quad)
+    });
+    let status = first_literal(&state.store, &iri, &state.capture.status);
+    // A proposed or rejected replacement carries the edge too, but replaced nothing.
+    let successor = match status.as_deref().is_some_and(super::lifecycle::is_retired) {
+        true => super::components::successors_of(state, &iri)?
+            .into_iter()
+            .find(|successor| {
+                first_literal(&state.store, successor, &state.capture.status)
+                    .is_none_or(|status| super::lifecycle::supersession_claim_in_force(&status))
+            }),
+        false => None,
+    };
+    Ok(Some(ExistingRecord {
+        iri,
+        status,
+        links,
+        successor,
+    }))
+}
+
+/// Write the edit provenance of a captured record if it has none, from the author
+/// and time stored on the record itself. Provenance is written after the capture
+/// commits, so an interruption can leave a record without it. The write lock keeps
+/// a request and its simultaneous repeat from both writing it.
+pub fn ensure_capture_provenance(state: &AppState, iri: &str) -> anyhow::Result<()> {
+    let _guard = state.lock_proposal_writes()?;
+    if crate::provenance::read_provenance(&state.store, iri)?.is_some() {
+        return Ok(());
+    }
+    let stored = |predicate: &str| {
+        first_literal(&state.store, iri, predicate)
+            .ok_or_else(|| anyhow::anyhow!("{iri} has no {}", local_name(predicate)))
+    };
+    let when =
+        DateTime::parse_from_rfc3339(&stored(&state.capture.timestamp)?)?.with_timezone(&Utc);
+    crate::provenance::record_provenance_at(
+        &state.store,
+        iri,
+        &stored(&state.capture.author)?,
+        when,
+    )
+}
+
+/// Caller holds `AppState::lock_proposal_writes`.
+fn record_decision_with_cluster_unlocked(
+    state: &AppState,
+    input: &RecordInput,
+    relations: &[(String, String)],
+    cluster: &[ClusterSlot<'_>],
+    author: &str,
+    when: DateTime<Utc>,
+) -> anyhow::Result<(RecordOutcome, Vec<MintedClusterNode>)> {
     // Up-front: resolve + legality-check every non-empty slot before recording
     // anything, so an illegal field/class mapping writes no record at all.
     let mut planned: Vec<(String, String, String, Vec<String>)> = Vec::new();

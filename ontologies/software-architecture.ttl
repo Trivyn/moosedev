@@ -226,6 +226,20 @@ trivyn:confidence a owl:AnnotationProperty ;
     rdfs:range xsd:string ;
     prov:wasGeneratedBy trivyn:UserAuthoringActivity .
 
+:hasIdempotencyKey a owl:DatatypeProperty ;
+    rdfs:label "has idempotency key" ;
+    rdfs:domain :InformationRecord ;
+    rdfs:range xsd:string ;
+    skos:definition "Records the caller-chosen key that identifies the request which created an information record, so that a repeated request finds the record instead of creating another.";
+    skos:altLabel "has idempotency key".
+
+:hasRequestHash a owl:DatatypeProperty ;
+    rdfs:label "has request hash" ;
+    rdfs:domain :InformationRecord ;
+    rdfs:range xsd:string ;
+    skos:definition "Records the digest of the request that created an information record under an idempotency key, so that reuse of the key for a different request is detected.";
+    skos:altLabel "has request hash".
+
 # =============================================================================
 # End of Domain Ontology
 # =============================================================================

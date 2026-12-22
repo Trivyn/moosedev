@@ -62,6 +62,27 @@ fn record_with_status(state: &AppState, title: &str, status: &str) -> String {
     .unwrap()
 }
 
+#[test]
+fn a_story_leaves_out_the_identity_of_the_creating_request() {
+    let state = story_state("request-identity");
+    let iri = record_with_status(&state, "Keyed decision", "accepted");
+    for predicate in [&state.capture.idempotency_key, &state.capture.request_hash] {
+        state
+            .store
+            .insert(&Quad::new(
+                NamedNode::new(&iri).unwrap(),
+                NamedNode::new(predicate).unwrap(),
+                oxigraph::model::Literal::new_simple_literal("publish-1"),
+                NamedNode::new(PROJECT_KG_GRAPH_IRI).unwrap(),
+            ))
+            .unwrap();
+    }
+    let detail = story_entity_detail(&state, &iri).unwrap().unwrap();
+    let shown = serde_json::to_string(&detail).unwrap();
+    assert!(shown.contains("Keyed decision"), "{shown}");
+    assert!(!shown.contains("publish-1"), "{shown}");
+}
+
 fn link_edge(state: &AppState, subject: &str, predicate: &str, object: &str) {
     let quad = Quad::new(
         NamedNode::new(subject).unwrap(),
