@@ -254,6 +254,9 @@ impl OpenAiCompatClient {
             "temperature": temperature,
             "stream": false,
         });
+        if let Some(max_tokens) = params.and_then(|p| p.max_tokens) {
+            body["max_tokens"] = json!(max_tokens);
+        }
         if let Some(response_format) = response_format {
             body["response_format"] = response_format;
         }
@@ -445,9 +448,13 @@ mod tests {
             StructuredOutputMode::Auto,
         );
         let schema = json!({"type": "object"});
-        for _ in 0..2 {
+        let params = LlmParams {
+            max_tokens: Some(1024),
+            ..LlmParams::default()
+        };
+        for params in [Some(&params), None] {
             let text = client
-                .chat_completion_json_schema("model", "prompt", None, "story", schema.clone())
+                .chat_completion_json_schema("model", "prompt", params, "story", schema.clone())
                 .await
                 .unwrap();
             assert_eq!(text, "{\"paragraphs\":[]}");
@@ -457,6 +464,9 @@ mod tests {
         assert!(requests[0].get("response_format").is_some());
         assert!(requests[1].get("response_format").is_none());
         assert!(requests[2].get("response_format").is_none());
+        assert_eq!(requests[0]["max_tokens"], 1024);
+        assert_eq!(requests[1]["max_tokens"], 1024);
+        assert!(requests[2].get("max_tokens").is_none());
         assert_eq!(client.take_usage(), (4, 6));
     }
 }

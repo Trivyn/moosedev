@@ -405,15 +405,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "caseless"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
-dependencies = [
- "unicode-normalization",
-]
-
-[[package]]
 name = "castaway"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2312,35 +2303,33 @@ dependencies = [
 
 [[package]]
 name = "moose"
-version = "0.29.0"
+version = "0.43.1"
 dependencies = [
  "async-trait",
- "candle-core",
- "candle-nn",
- "candle-transformers",
  "chrono",
  "chrono-tz",
  "futures",
- "hf-hub",
- "howl-reasoner",
- "jsonrepair",
+ "moose-algebra",
+ "moose-alignment",
+ "moose-cnl",
+ "moose-core",
+ "moose-dialogue",
+ "moose-discourse",
+ "moose-embed",
+ "moose-governance",
+ "moose-ingest",
  "moose-lang",
+ "moose-schema",
+ "moose-sensor",
  "moult",
- "num-bigint",
- "num-integer",
- "num-traits",
  "oxigraph",
  "regex",
  "serde",
  "serde_json",
  "sha2",
- "snarl-shacl",
- "spareval",
  "spargebra",
  "sqlx",
  "strsim",
- "thiserror 2.0.18",
- "tokenizers",
  "tokio",
  "tracing",
  "unicode-normalization",
@@ -2348,10 +2337,170 @@ dependencies = [
 ]
 
 [[package]]
-name = "moose-lang"
-version = "0.29.0"
+name = "moose-algebra"
+version = "0.43.1"
 dependencies = [
- "caseless",
+ "chrono",
+ "chrono-tz",
+ "moose-core",
+ "moose-lang",
+ "moose-schema",
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+ "oxigraph",
+ "regex",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moose-alignment"
+version = "0.43.1"
+dependencies = [
+ "async-trait",
+ "futures",
+ "howl-reasoner",
+ "moose-core",
+ "moose-embed",
+ "moose-lang",
+ "moose-schema",
+ "moose-sensor",
+ "oxigraph",
+ "serde",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "moose-cnl"
+version = "0.43.1"
+dependencies = [
+ "chrono",
+ "moose-algebra",
+ "moose-core",
+ "moose-lang",
+ "moose-schema",
+ "oxigraph",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "moose-core"
+version = "0.43.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "moose-lang",
+ "oxigraph",
+ "serde",
+ "serde_json",
+ "spargebra",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moose-dialogue"
+version = "0.43.1"
+dependencies = [
+ "moose-algebra",
+ "moose-core",
+ "moose-governance",
+ "moose-lang",
+ "moose-schema",
+ "oxigraph",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "moose-discourse"
+version = "0.43.1"
+dependencies = [
+ "moose-algebra",
+ "moose-cnl",
+ "moose-core",
+ "moose-dialogue",
+ "moose-governance",
+ "moose-lang",
+ "moose-schema",
+ "oxigraph",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "moose-embed"
+version = "0.43.1"
+dependencies = [
+ "async-trait",
+ "candle-core",
+ "candle-nn",
+ "candle-transformers",
+ "hf-hub",
+ "moose-core",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokenizers",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "moose-governance"
+version = "0.43.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "moose-core",
+ "moose-embed",
+ "moose-lang",
+ "moose-schema",
+ "oxigraph",
+ "sha2",
+ "snarl-shacl",
+ "spareval",
+ "spargebra",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moose-ingest"
+version = "0.43.1"
+dependencies = [
+ "chrono",
+ "moose-cnl",
+ "moose-core",
+ "moose-governance",
+ "moose-lang",
+ "moose-schema",
+ "moose-sensor",
+ "moult",
+ "regex",
+ "serde",
+ "sha2",
+ "spargebra",
+ "thiserror 2.0.18",
+ "unicode-segmentation",
+ "uuid",
+]
+
+[[package]]
+name = "moose-lang"
+version = "0.43.1"
+dependencies = [
+ "chrono",
+ "chrono-tz",
  "moult",
  "regex",
  "rust-stemmers",
@@ -2361,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "moose-mcp"
-version = "0.29.0"
+version = "0.43.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2375,6 +2524,34 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "moose-schema"
+version = "0.43.1"
+dependencies = [
+ "moose-core",
+ "moose-embed",
+ "moose-lang",
+ "oxigraph",
+ "regex",
+ "sha2",
+ "strsim",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "moose-sensor"
+version = "0.43.1"
+dependencies = [
+ "async-trait",
+ "jsonrepair",
+ "moose-core",
+ "moose-schema",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -2419,9 +2596,9 @@ dependencies = [
 
 [[package]]
 name = "moult"
-version = "0.4.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f909c77dc0ed4e368caa67cd7a1c01f7706b59c75964609d9d8a94e6afa7697e"
+checksum = "885c0610337e30c20c80246219886ed1aeef2a9b1b5f9378ae7d9c19fb4df28d"
 
 [[package]]
 name = "native-tls"
@@ -2693,8 +2870,8 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxigraph"
-version = "0.5.9"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.5.13"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "dashmap",
  "getrandom 0.3.4",
@@ -2730,8 +2907,8 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 
 [[package]]
 name = "oxjsonld"
-version = "0.2.5"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.2.7"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "json-event-parser",
  "oxiri",
@@ -2742,8 +2919,8 @@ dependencies = [
 
 [[package]]
 name = "oxrdf"
-version = "0.3.3"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.3.5"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "hex",
  "oxilangtag",
@@ -2756,8 +2933,8 @@ dependencies = [
 
 [[package]]
 name = "oxrdfio"
-version = "0.2.5"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.2.7"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "oxjsonld",
  "oxrdf",
@@ -2768,8 +2945,8 @@ dependencies = [
 
 [[package]]
 name = "oxrdfxml"
-version = "0.2.3"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.2.5"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -2780,8 +2957,8 @@ dependencies = [
 
 [[package]]
 name = "oxrocksdb-sys"
-version = "0.5.9"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.5.13"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "bindgen",
  "cc",
@@ -2789,16 +2966,16 @@ dependencies = [
 
 [[package]]
 name = "oxsdatatypes"
-version = "0.2.2"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.2.4"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "oxttl"
-version = "0.2.3"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.2.5"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "memchr",
  "oxilangtag",
@@ -3973,8 +4150,8 @@ dependencies = [
 
 [[package]]
 name = "sparesults"
-version = "0.3.3"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.3.5"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "json-event-parser",
  "memchr",
@@ -3985,8 +4162,8 @@ dependencies = [
 
 [[package]]
 name = "spareval"
-version = "0.2.6"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.2.9"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "hex",
  "json-event-parser",
@@ -4007,8 +4184,8 @@ dependencies = [
 
 [[package]]
 name = "spargebra"
-version = "0.4.6"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.4.8"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -4020,8 +4197,8 @@ dependencies = [
 
 [[package]]
 name = "sparopt"
-version = "0.3.6"
-source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.9.1#cb7ce9418bb701483fa8ab4b3c3616e6412affed"
+version = "0.3.9"
+source = "git+https://github.com/Trivyn/oxigraph-trivyn.git?tag=trivyn-0.5.13.1#5ac5990e4115beea29c6df4be22f293580ade76c"
 dependencies = [
  "oxrdf",
  "rand 0.9.4",
