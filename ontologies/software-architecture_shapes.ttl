@@ -113,6 +113,16 @@ shape:InformationRecordShape a sh:NodeShape ;
         sh:datatype xsd:string
     ] ;
     sh:property [
+        sh:path domain:hasIdempotencyKey ;
+        sh:datatype xsd:string ;
+        sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path domain:hasRequestHash ;
+        sh:datatype xsd:string ;
+        sh:maxCount 1
+    ] ;
+    sh:property [
         sh:path domain:concerns ;
         sh:or (
             [ sh:class domain:SystemComponent ]

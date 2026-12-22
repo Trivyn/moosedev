@@ -542,6 +542,18 @@ fn reject_managed_relation_args(
 /// Architecture/code vocabularies define the reportable domain surface; this
 /// avoids leaking generic alignment superproperties into repair suggestions.
 fn semantic_outgoing_edges(state: &AppState, subject: &NamedNode) -> Vec<AppliedEdge> {
+    outgoing_edges(state, subject, |_, local| {
+        !LIFECYCLE_PREDICATES.contains(&local)
+    })
+}
+
+/// Domain object-property edges from `subject` that `keep` accepts, given the
+/// quad and its predicate's local name.
+pub(super) fn outgoing_edges(
+    state: &AppState,
+    subject: &NamedNode,
+    keep: impl Fn(&Quad, &str) -> bool,
+) -> Vec<AppliedEdge> {
     let project_graph = NamedNodeRef::new_unchecked(PROJECT_KG_GRAPH_IRI);
     let mut edges = state
         .store
@@ -553,7 +565,7 @@ fn semantic_outgoing_edges(state: &AppState, subject: &NamedNode) -> Vec<Applied
         )
         .flatten()
         .filter_map(|quad| {
-            let object = match quad.object {
+            let object = match &quad.object {
                 oxigraph::model::Term::NamedNode(object) => object,
                 _ => return None,
             };
@@ -568,7 +580,7 @@ fn semantic_outgoing_edges(state: &AppState, subject: &NamedNode) -> Vec<Applied
                 return None;
             }
             let predicate_local = local_name(predicate_iri).to_string();
-            if LIFECYCLE_PREDICATES.contains(&predicate_local.as_str()) {
+            if !keep(&quad, &predicate_local) {
                 return None;
             }
             Some(AppliedEdge {

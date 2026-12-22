@@ -41,6 +41,8 @@ pub const ONTOLOGY_GRAPH_IRIS: [&str; 6] = [
 /// whole dataset. Ontology graphs are copied unchanged; in every other graph a
 /// quad whose subject or object is a hidden node is dropped. A node is hidden
 /// when its lifecycle status in the project graph is proposed or rejected.
+/// The idempotency key and request hash of a record are dropped as well: they
+/// identify a request and would reach the LLM as facts about the project.
 ///
 /// One read transaction pins both passes to the same snapshot: a proposal
 /// committed between status discovery and copying must not enter the view
@@ -87,7 +89,10 @@ pub fn authoritative_view(state: &AppState, graphs: Option<&[&str]>) -> anyhow::
 
     let mut visible = Vec::new();
     let mut keep = |quad: Quad| {
-        if is_ontology(&quad.graph_name) || !touches_hidden(&quad) {
+        let visible_quad = is_ontology(&quad.graph_name)
+            || !(touches_hidden(&quad)
+                || state.capture.is_request_identity(quad.predicate.as_str()));
+        if visible_quad {
             visible.push(quad);
         }
     };

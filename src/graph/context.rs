@@ -826,7 +826,7 @@ fn build_context_item(
             .flatten()
         {
             let pred = q.predicate.as_str();
-            if pred == moose::RDF_TYPE {
+            if pred == moose::RDF_TYPE || state.capture.is_request_identity(pred) {
                 continue;
             }
             match &q.object {

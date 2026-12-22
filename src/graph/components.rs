@@ -590,8 +590,16 @@ fn find_components<'a>(
 /// The component that replaced `iri`: the stored `isSupersededBy`, else the
 /// subject of a `supersedes` edge naming it.
 fn successor_of(state: &AppState, iri: &str) -> anyhow::Result<Option<String>> {
+    Ok(successors_of(state, iri)?.into_iter().next())
+}
+
+/// Every node with a supersession edge over `iri`, stored `isSupersededBy` edges
+/// first. The edge is only a claim: see
+/// [`supersession_claim_in_force`](super::lifecycle::supersession_claim_in_force).
+pub(super) fn successors_of(state: &AppState, iri: &str) -> anyhow::Result<Vec<String>> {
     let graph = GraphNameRef::NamedNode(NamedNodeRef::new(PROJECT_KG_GRAPH_IRI)?);
     let node = NamedNodeRef::new(iri)?;
+    let mut successors = Vec::new();
     let successor = state.resolve_object_property("isSupersededBy")?;
     for quad in state.store.quads_for_pattern(
         Some(node.into()),
@@ -600,7 +608,7 @@ fn successor_of(state: &AppState, iri: &str) -> anyhow::Result<Option<String>> {
         Some(graph),
     ) {
         if let Term::NamedNode(successor) = quad?.object {
-            return Ok(Some(successor.into_string()));
+            successors.push(successor.into_string());
         }
     }
     let supersedes = state.resolve_object_property("supersedes")?;
@@ -611,10 +619,10 @@ fn successor_of(state: &AppState, iri: &str) -> anyhow::Result<Option<String>> {
         Some(graph),
     ) {
         if let NamedOrBlankNode::NamedNode(successor) = quad?.subject {
-            return Ok(Some(successor.into_string()));
+            successors.push(successor.into_string());
         }
     }
-    Ok(None)
+    Ok(successors)
 }
 
 /// One sentence saying what became of a retired component, naming its

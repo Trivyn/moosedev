@@ -27,7 +27,7 @@ relationships need synthesis, and use `sparql` for exact or exhaustive reads.
 
 | Tool | Purpose |
 | --- | --- |
-| `record_important_decision` | Record a typed decision, lesson, constraint, pattern, anti-pattern, or requirement. |
+| `record_important_decision` | Record a typed decision, lesson, constraint, pattern, anti-pattern, or requirement. With an `idempotency_key`, the call is safe to retry; see [Retrying an interrupted capture](#retrying-an-interrupted-capture). |
 | `supersede_decision` | Replace a record while preserving the prior version and the rationale for the change. |
 | `retract_decision` | Deprecate a record that no longer applies and has no replacement. |
 | `relate` | Add an ontology-legal relationship between existing records. `supersedes` is accepted only from a `proposed` record and `isSupersededBy` never; use `supersede_decision` to replace a record. |
@@ -37,6 +37,26 @@ relationships need synthesis, and use `sparql` for exact or exhaustive reads.
 | `remove_component_paths` | Remove path coverage from a system component, e.g. the old paths after its files move. |
 | `retire_component` | Retire a system component. With `into`, merge it into another: its `concerns`/`constrains`/`realizes` links and paths move there and the other component supersedes it, which widens each moved Constraint to all of that component's files, and that component's own Constraints to the moved paths. Without `into`, deprecate it, which stops its Constraints being delivered. `dry_run: true` reports the affected Constraints, writes nothing, and returns a `review_token`. Pass the token in the real call to apply only the impact that was reviewed: if the components, their links, paths or affected Constraints changed since, nothing is written and the reply starts with `CONFLICT`. Not reversible through a tool. |
 | `rename_component` | Rename a system component in place, keeping its IRI and links. Refused if another current component has the name. With `expected_name`, a component that no longer has that name is left alone and the reply starts with `CONFLICT`. |
+
+#### Retrying an interrupted capture
+
+A client that stops before it reads the reply cannot tell whether
+`record_important_decision` wrote its record. Send an `idempotency_key` (any
+string of up to 200 characters that is unique in the project, such as a UUID)
+and repeat the identical request with the same key:
+
+- The first request creates the record. A repeat writes nothing new and returns
+  the original IRI with its current links and status, including after a restart,
+  from another session, or when both arrive at once.
+- A different request with a used key is refused, and the reply starts with
+  `CONFLICT`. `author` and `timestamp` are compared only when they are supplied.
+- Requests without a key always create a record. Similar titles are never merged.
+
+The key and a hash of the request are stored on the record in
+`.moosedev/kg.nq`. They keep working in a clone of the repository, and anyone
+who can read the repository can read them, so do not put secrets in a key. If two
+Git branches use the same key and are merged, the graph holds two records with
+it, and a repeat is refused with a `CONFLICT` that names both.
 
 Use supersession or retraction to correct the graph. Do not create silent
 duplicates or delete historical knowledge.
