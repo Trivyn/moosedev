@@ -229,8 +229,10 @@ code under my cursor?"*.
    add-only. Skip components with no code home (process/docs components) — do not force paths.
    If two components turn out to be one, fold one into the other with
    `retire_component(component, rationale, into)`: preview with `dry_run: true`, show the user the
-   Constraints whose reach changes, and ask once for all the merges. Retire one with no successor
-   without `into`; rename one whose scope changed with `rename_component`; remove a single wrong
+   Constraints whose reach changes, and ask once for all the merges. Pass each preview's
+   `review_token` in the real call. One merge changes the impact of the next into the same
+   component, so preview that next one again first, and go back to the user only if it shows
+   something they have not approved. Retire one with no successor without `into`; rename one whose scope changed with `rename_component`; remove a single wrong
    link with `unrelate`.
 2. **Mint the skeleton** (operator step, daemon stopped — it holds the store lock; the CLI
    prints the pidfile hint): `moosedev index && moosedev mint` — review the dry-run

@@ -19,7 +19,9 @@ use super::capture::{
 use super::context::first_literal;
 use super::lifecycle::{declared_inverses, in_working_set, is_retired, LIFECYCLE_PREDICATES};
 use super::state::AppState;
-use super::util::{datatype_property_iri, is_subclass_of, local_name, mint_instance_iri};
+use super::util::{
+    datatype_property_iri, is_subclass_of, local_name, mint_instance_iri, WriteConflict,
+};
 use super::PROJECT_KG_GRAPH_IRI;
 
 /// A SystemComponent from the project KG together with the repo paths it
@@ -283,16 +285,7 @@ pub fn components_for_path<'a>(
         let specificity = component
             .covers_paths
             .iter()
-            .filter_map(|covers_path| {
-                if covers_path == COVERS_WHOLE_PROJECT {
-                    Some(0)
-                } else if covers_path.ends_with('/') {
-                    path.starts_with(covers_path.as_str())
-                        .then_some(covers_path.len())
-                } else {
-                    (path == covers_path).then_some(covers_path.len())
-                }
-            })
+            .filter_map(|covers_path| coverage_specificity(covers_path, path))
             .max();
         if let Some(specificity) = specificity {
             matched.push((component, specificity));
@@ -303,6 +296,17 @@ pub fn components_for_path<'a>(
         .into_iter()
         .map(|(component, _)| component)
         .collect()
+}
+
+/// How specifically one `coversPath` value covers `path`; `None` when it does not.
+fn coverage_specificity(covers_path: &str, path: &str) -> Option<usize> {
+    if covers_path == COVERS_WHOLE_PROJECT {
+        Some(0)
+    } else if covers_path.ends_with('/') {
+        path.starts_with(covers_path).then_some(covers_path.len())
+    } else {
+        (path == covers_path).then_some(covers_path.len())
+    }
 }
 
 /// Declare repository path coverage for a minted `SystemComponent`.
@@ -784,6 +788,22 @@ pub struct RetireOutcome {
     /// on a merge their reach widens to the successor, on a plain retire they
     /// stop being delivered through it. Sorted by title.
     pub affected_constraints: Vec<LinkedRecord>,
+    /// The successor's own current Constraints (not already listed above) that
+    /// start to govern the moved paths, when it did not cover them before.
+    /// Sorted by title; empty on a plain retire.
+    pub successor_constraints: Vec<LinkedRecord>,
+    /// Identifies the impact reported here (see [`RetireMode::Apply`]).
+    pub review_token: String,
+}
+
+/// Whether [`retire_component`] previews or writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireMode<'a> {
+    /// Run every check, return the report, write and mint nothing.
+    DryRun,
+    /// Write. With the `review_token` of an earlier dry run, only if the impact
+    /// is still the one that run reported; otherwise fail with [`WriteConflict`].
+    Apply { review_token: Option<&'a str> },
 }
 
 /// Retire a `SystemComponent`, or merge it into another (issue #69).
@@ -794,17 +814,30 @@ pub struct RetireOutcome {
 /// stored explicitly, never left to the reasoner), carries the Rationale, and
 /// receives its asserted `concerns`/`constrains`/`realizes` edges and its
 /// paths; the retired component becomes `superseded`. Everything else incident
-/// to it is reported, not moved. One transaction; `dry_run` runs every check
-/// and returns the same report without writing or minting anything.
+/// to it is reported, not moved. One transaction; `mode` chooses between a
+/// preview and the write, and can make the write conditional on a preview
+/// (issue #85). The token is compared under the same lock as the write.
 pub fn retire_component(
     state: &AppState,
     component: &str,
     rationale: &str,
     into: Option<&str>,
-    dry_run: bool,
+    mode: RetireMode<'_>,
     author: &str,
     when: DateTime<Utc>,
 ) -> anyhow::Result<RetireOutcome> {
+    let reviewed = match mode {
+        RetireMode::DryRun => None,
+        RetireMode::Apply { review_token } => review_token,
+    };
+    // A component the preview resolved can since have been retired or renamed.
+    // That is a stale review like any other, not a bad argument.
+    let stale = |error: anyhow::Error| match reviewed {
+        Some(_) => stale_review(&format!(
+            "the reviewed components cannot be resolved as given ({error:#})"
+        )),
+        None => error,
+    };
     let rationale = rationale.trim();
     anyhow::ensure!(
         !rationale.is_empty(),
@@ -812,10 +845,11 @@ pub fn retire_component(
     );
     let _proposal_guard = state.lock_proposal_writes()?;
     let all = load_component_records(state)?;
-    let retiring = resolve_retiring_component(state, &all, component)?;
+    let retiring = resolve_retiring_component(state, &all, component).map_err(stale)?;
     let successor = into
         .map(|query| resolve_merge_target(state, &all, query, retiring))
-        .transpose()?;
+        .transpose()
+        .map_err(stale)?;
     let a_node = NamedNode::new(retiring.iri())?;
     let graph = GraphName::NamedNode(NamedNode::new(PROJECT_KG_GRAPH_IRI)?);
 
@@ -851,11 +885,35 @@ pub fn retire_component(
         None => (
             Vec::new(),
             retiring.entry.covers_paths.iter().cloned().collect(),
-            linked_records(state, &a_node, |predicate| {
-                !lifecycle.iter().any(|iri| iri == predicate)
+            linked_records(state, &a_node, |quad| {
+                !lifecycle.iter().any(|iri| iri == quad.predicate.as_str())
             })?,
         ),
     };
+
+    let affected_constraints = affected_constraints(state, &a_node, &inferred)?;
+    let successor_constraints = match successor {
+        Some(successor) if widens_coverage(successor, &moved_paths) => {
+            let mut constraints =
+                self::affected_constraints(state, &NamedNode::new(successor.iri())?, &inferred)?;
+            constraints.retain(|constraint| !affected_constraints.contains(constraint));
+            constraints
+        }
+        _ => Vec::new(),
+    };
+    let review_token = impact_token(
+        state,
+        &a_node,
+        successor,
+        &moved_edges,
+        [&affected_constraints, &successor_constraints],
+        &inferred,
+    )?;
+    if reviewed.is_some_and(|reviewed| reviewed != review_token) {
+        return Err(stale_review(
+            "the components, their links, paths or Constraints changed since the reviewed preview",
+        ));
+    }
 
     let status = if successor.is_some() {
         "superseded"
@@ -868,16 +926,18 @@ pub fn retire_component(
         status: status.to_string(),
         successor: successor.map(|entry| (entry.iri().to_string(), entry.entry.name.clone())),
         rationale_iri: None,
-        dry_run,
+        dry_run: mode == RetireMode::DryRun,
         moved_edges,
         moved_paths,
         paths_already_on_successor,
         not_moved_edges,
         remaining_paths,
         remaining_records,
-        affected_constraints: affected_constraints(state, &a_node)?,
+        affected_constraints,
+        successor_constraints,
+        review_token,
     };
-    if dry_run {
+    if outcome.dry_run {
         return Ok(outcome);
     }
 
@@ -988,6 +1048,87 @@ pub fn retire_component(
 
     outcome.rationale_iri = Some(rationale_iri);
     Ok(outcome)
+}
+
+fn stale_review(reason: &str) -> anyhow::Error {
+    WriteConflict(format!(
+        "nothing was written: {reason}. Run \
+         `retire_component` again with `dry_run: true`, show the user the updated report, and \
+         pass its new `review_token` once they confirm."
+    ))
+    .into()
+}
+
+/// Whether moving `paths` to `successor` extends what it covers. A path inside
+/// a directory it already covers does not.
+fn widens_coverage(successor: &StatusedComponent, paths: &[String]) -> bool {
+    paths.iter().any(|path| {
+        !successor
+            .entry
+            .covers_paths
+            .iter()
+            .any(|covered| coverage_specificity(covered, path).is_some())
+    })
+}
+
+/// Digest of everything a retirement's reviewer approved: the component itself
+/// with all its links and paths, the successor's identity, status and paths,
+/// and the full text of every Constraint whose reach changes.
+///
+/// Covers asserted quads only. Reads materialize inferred ones at any time, and
+/// a preview must not go stale because someone ran a query.
+fn impact_token(
+    state: &AppState,
+    node: &NamedNode,
+    successor: Option<&StatusedComponent>,
+    moved_edges: &[MovedEdge],
+    constraints: [&[LinkedRecord]; 2],
+    inferred: &HashSet<Quad>,
+) -> anyhow::Result<String> {
+    // One fact per line. N-Quads and `{:?}` both escape line breaks, so two
+    // different impacts cannot render the same.
+    let mut facts: BTreeSet<String> = incident_quads(state, node)?
+        .iter()
+        .filter(|quad| !inferred.contains(quad))
+        .map(ToString::to_string)
+        .collect();
+    facts.insert(format!("retire {node}"));
+    if let Some(successor) = successor {
+        facts.insert(format!(
+            "into {:?}",
+            (
+                successor.iri(),
+                &successor.entry.name,
+                &successor.status,
+                &successor.entry.covers_paths
+            )
+        ));
+    }
+    for edge in moved_edges.iter().filter(|edge| edge.already_on_successor) {
+        facts.insert(format!(
+            "already on successor {:?}",
+            (&edge.predicate_local, &edge.subject_iri)
+        ));
+    }
+    let graph = GraphNameRef::NamedNode(NamedNodeRef::new(PROJECT_KG_GRAPH_IRI)?);
+    for (reach, records) in ["retired", "successor"].into_iter().zip(constraints) {
+        for record in records {
+            facts.insert(format!("constraint of {reach} {:?}", record.iri));
+            for quad in state.store.quads_for_pattern(
+                Some(NamedNodeRef::new(&record.iri)?.into()),
+                None,
+                None,
+                Some(graph),
+            ) {
+                let quad = quad?;
+                if matches!(quad.object, Term::Literal(_)) && !inferred.contains(&quad) {
+                    facts.insert(quad.to_string());
+                }
+            }
+        }
+    }
+    let facts = facts.into_iter().collect::<Vec<_>>().join("\n");
+    Ok(crate::canonical::sha256_hex(&facts))
 }
 
 /// The quads a merge rewrites, and the part of the report they produce.
@@ -1163,9 +1304,14 @@ fn not_moved_edges(
     Ok(edges)
 }
 
-/// Current Constraints linked to `node` by `concerns`/`constrains` in either
-/// orientation, sorted by title.
-fn affected_constraints(state: &AppState, node: &NamedNode) -> anyhow::Result<Vec<LinkedRecord>> {
+/// Current Constraints linked to `node` by an asserted `concerns`/`constrains`
+/// edge in either orientation, sorted by title. An inferred edge is only the
+/// inverse of an asserted one, so skipping it loses no Constraint.
+fn affected_constraints(
+    state: &AppState,
+    node: &NamedNode,
+    inferred: &HashSet<Quad>,
+) -> anyhow::Result<Vec<LinkedRecord>> {
     let mut governing = Vec::new();
     for local in ["concerns", "constrains"] {
         let forward = state.resolve_object_property(local)?;
@@ -1173,8 +1319,8 @@ fn affected_constraints(state: &AppState, node: &NamedNode) -> anyhow::Result<Ve
         governing.push(forward);
     }
     let constraint = state.resolve_class("Constraint")?;
-    Ok(linked_records(state, node, |predicate| {
-        governing.iter().any(|iri| iri == predicate)
+    Ok(linked_records(state, node, |quad| {
+        governing.iter().any(|iri| iri == quad.predicate.as_str()) && !inferred.contains(quad)
     })?
     .into_iter()
     .filter(|record| {
@@ -1324,17 +1470,17 @@ fn incident_quads(state: &AppState, node: &NamedNode) -> anyhow::Result<Vec<Quad
     Ok(quads)
 }
 
-/// Records linked to `node` in either direction by a predicate `keep` admits,
-/// asserted or inferred, deduplicated and sorted by title.
+/// Records linked to `node` in either direction by an edge `keep` admits,
+/// deduplicated and sorted by title.
 fn linked_records(
     state: &AppState,
     node: &NamedNode,
-    keep: impl Fn(&str) -> bool,
+    keep: impl Fn(&Quad) -> bool,
 ) -> anyhow::Result<Vec<LinkedRecord>> {
     let mut seen = BTreeSet::new();
     let mut records = Vec::new();
     for quad in incident_quads(state, node)? {
-        if !keep(quad.predicate.as_str()) {
+        if !keep(&quad) {
             continue;
         }
         let other = match (&quad.subject, &quad.object) {
@@ -1378,16 +1524,35 @@ pub struct RenameOutcome {
 /// on it, for a component whose scope widened. Replaces `rdfs:label`,
 /// `hasComponentName` and (when present) the capture title in one transaction.
 /// Refused when another current component already has the name.
+///
+/// With `expected_name`, the rename applies only while that is still the
+/// component's name, and otherwise fails with [`WriteConflict`] (issue #85). A
+/// component that already has `new_name` is a no-op either way, so a retry after
+/// a lost reply succeeds.
 pub fn rename_component(
     state: &AppState,
     component: &str,
     new_name: &str,
+    expected_name: Option<&str>,
 ) -> anyhow::Result<RenameOutcome> {
     let new_name = new_name.trim();
     anyhow::ensure!(!new_name.is_empty(), "a component name must not be empty");
     let _guard = state.lock_proposal_writes()?;
     let all = load_component_records(state)?;
-    let target = resolve_current_component(state, &all, component)?;
+    let stale = |reason: String| -> anyhow::Error {
+        WriteConflict(format!(
+            "nothing was renamed: {reason}. Read the component's current name, confirm the rename \
+             with the user, and retry with that name as `expected_name`."
+        ))
+        .into()
+    };
+    let target =
+        resolve_current_component(state, &all, component).map_err(|error| match expected_name {
+            Some(_) => stale(format!(
+                "the component cannot be resolved as given ({error:#})"
+            )),
+            None => error,
+        })?;
     let mut outcome = RenameOutcome {
         component_iri: target.iri().to_string(),
         old_name: target.entry.name.clone(),
@@ -1396,6 +1561,13 @@ pub fn rename_component(
     };
     if target.entry.name == new_name {
         return Ok(outcome);
+    }
+    if let Some(expected) = expected_name.filter(|expected| *expected != target.entry.name) {
+        return Err(stale(format!(
+            "SystemComponent {} was expected to be named {expected:?} but is now {:?}",
+            target.iri(),
+            target.entry.name
+        )));
     }
     if let Some(clash) = all.iter().find(|entry| {
         entry.is_current()

@@ -35,8 +35,8 @@ relationships need synthesis, and use `sparql` for exact or exhaustive reads.
 | `link_code` | Link a record to a code entity by source position or stable symbol. |
 | `declare_component_paths` | Map repository paths to an existing system component. |
 | `remove_component_paths` | Remove path coverage from a system component, e.g. the old paths after its files move. |
-| `retire_component` | Retire a system component. With `into`, merge it into another: its `concerns`/`constrains`/`realizes` links and paths move there and the other component supersedes it, which widens each moved Constraint to all of that component's files. Without `into`, deprecate it, which stops its Constraints being delivered. `dry_run: true` reports the affected Constraints and writes nothing. Not reversible through a tool. |
-| `rename_component` | Rename a system component in place, keeping its IRI and links. Refused if another current component has the name. |
+| `retire_component` | Retire a system component. With `into`, merge it into another: its `concerns`/`constrains`/`realizes` links and paths move there and the other component supersedes it, which widens each moved Constraint to all of that component's files, and that component's own Constraints to the moved paths. Without `into`, deprecate it, which stops its Constraints being delivered. `dry_run: true` reports the affected Constraints, writes nothing, and returns a `review_token`. Pass the token in the real call to apply only the impact that was reviewed: if the components, their links, paths or affected Constraints changed since, nothing is written and the reply starts with `CONFLICT`. Not reversible through a tool. |
+| `rename_component` | Rename a system component in place, keeping its IRI and links. Refused if another current component has the name. With `expected_name`, a component that no longer has that name is left alone and the reply starts with `CONFLICT`. |
 
 Use supersession or retraction to correct the graph. Do not create silent
 duplicates or delete historical knowledge.

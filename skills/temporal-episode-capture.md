@@ -92,8 +92,10 @@ about code that no longer exists. Two per-episode rules and two operator steps k
   immediately.
 - Components move and merge as the code does. Fold a component into another with
   `retire_component(component, rationale, into)`: preview with `dry_run: true`, show the user the
-  Constraints whose reach changes, and ask once for all the merges in the refactor. Retire one
-  with no successor without `into`; rename one whose scope changed with `rename_component`;
+  Constraints whose reach changes, and ask once for all the merges in the refactor. Pass each
+  preview's `review_token` in the real call. One merge changes the impact of the next into the
+  same component, so preview that next one again first, and go back to the user only if it shows
+  something they have not approved. Retire one with no successor without `into`; rename one whose scope changed with `rename_component`;
   remove a single wrong link with `unrelate`.
 - When a record's subject is a *specific* function/type/module that **still exists at HEAD**,
   link it: `link_code(record_iri, predicate, symbol | file/line/col)`. **Never take positions
