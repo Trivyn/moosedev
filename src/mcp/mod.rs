@@ -16,6 +16,7 @@ use rmcp::service::RequestContext;
 use rmcp::{
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler,
 };
+use serde_json::json;
 
 use crate::alignment;
 use crate::export::{self, ExportFormat, ExportScope};
@@ -67,6 +68,30 @@ fn format_path_list(paths: &[String]) -> String {
     } else {
         format!("[{}]", paths.join(", "))
     }
+}
+
+/// Reply to a repeated `record_important_decision`: the original record as it
+/// stands now, which later edits may have moved on from what was sent.
+fn format_existing_record(kind: &str, existing: &graph::ExistingRecord) -> String {
+    let mut reply = format!(
+        "Already recorded {kind} → {} (same idempotency_key and request; nothing new was written)",
+        existing.iri
+    );
+    if !existing.links.is_empty() {
+        let links: Vec<String> = existing
+            .links
+            .iter()
+            .map(|e| format!("{} → {}", e.predicate_local, e.object_iri))
+            .collect();
+        reply.push_str(&format!("\nLinked: {}", links.join(", ")));
+    }
+    if let Some(status) = &existing.status {
+        reply.push_str(&format!("\nStatus: {status}"));
+        if let Some(successor) = &existing.successor {
+            reply.push_str(&format!(", replaced by {successor}"));
+        }
+    }
+    reply
 }
 
 fn format_record_line(record: &graph::LinkedRecord) -> String {
@@ -547,6 +572,9 @@ fn long_title_note(title: &str) -> String {
     }
 }
 
+/// The class `record_important_decision` records when `kind` is omitted.
+const DEFAULT_RECORD_KIND: &str = "ArchitecturalDecision";
+
 /// Arguments for the `record_important_decision` tool.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct RecordDecisionArgs {
@@ -583,6 +611,86 @@ pub struct RecordDecisionArgs {
     /// each — mints a `Consequence` node linked via `resultsIn`, in this same call.
     /// OMIT if none is known yet; do not pad.
     pub consequences: Option<Vec<String>>,
+    /// Optional key you generate (e.g. a UUID) to make this call safe to retry
+    /// when its reply may have been lost. Repeating the identical request with the
+    /// same key returns the record it already created; a different request with the
+    /// same key is refused with a reply starting "CONFLICT". Unique per project, at
+    /// most 200 characters. It is stored in the committed graph, so never put a
+    /// secret in it.
+    pub idempotency_key: Option<String>,
+}
+
+/// Longest accepted `idempotency_key`, in characters.
+const MAX_IDEMPOTENCY_KEY_CHARS: usize = 200;
+
+impl RecordDecisionArgs {
+    /// The identity of this request when the caller gave it a key.
+    ///
+    /// The hash covers what was sent, not what it resolved to. `author` and
+    /// `timestamp` count only when supplied: their defaults differ between a
+    /// request and its retry. Absent fields are left out of the digest, so adding
+    /// an argument later does not change the hash of requests that lack it.
+    fn request_identity(&self) -> Result<Option<graph::RequestIdentity>, String> {
+        let Some(key) = self.idempotency_key.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if key.is_empty() || key.chars().count() > MAX_IDEMPOTENCY_KEY_CHARS {
+            return Err(format!(
+                "`idempotency_key` must have 1 to {MAX_IDEMPOTENCY_KEY_CHARS} characters; omit it \
+                 for a call that should always create a record"
+            ));
+        }
+        fn text(value: &Option<String>) -> Option<&str> {
+            value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+        }
+        // Order carries no meaning in these lists.
+        fn list(values: &Option<Vec<String>>) -> Option<Vec<&str>> {
+            let mut values: Vec<&str> = values
+                .iter()
+                .flatten()
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .collect();
+            values.sort_unstable();
+            (!values.is_empty()).then_some(values)
+        }
+        let mut relations: Vec<(&str, &str)> = self
+            .relations
+            .iter()
+            .flatten()
+            .map(|r| (r.predicate.as_str(), r.target.as_str()))
+            .collect();
+        relations.sort_unstable();
+        relations.dedup();
+        let fields = [
+            (
+                "kind",
+                Some(json!(self.kind.as_deref().unwrap_or(DEFAULT_RECORD_KIND))),
+            ),
+            ("title", Some(json!(self.title.trim()))),
+            ("description", text(&self.description).map(|v| json!(v))),
+            ("status", text(&self.status).map(|v| json!(v))),
+            ("timestamp", text(&self.timestamp).map(|v| json!(v))),
+            ("author", text(&self.author).map(|v| json!(v))),
+            (
+                "relations",
+                (!relations.is_empty()).then(|| json!(relations)),
+            ),
+            (
+                "alternatives_considered",
+                list(&self.alternatives_considered).map(|v| json!(v)),
+            ),
+            ("consequences", list(&self.consequences).map(|v| json!(v))),
+        ];
+        let sent: std::collections::BTreeMap<&str, serde_json::Value> = fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+        Ok(Some(graph::RequestIdentity {
+            key: key.to_string(),
+            hash: crate::canonical::sha256_hex(&json!(sent).to_string()),
+        }))
+    }
 }
 
 /// One inline relation for a capture or supersession: an object property plus its
@@ -1149,7 +1257,7 @@ impl MooseDevServer {
 
     /// Record a typed knowledge item into the durable project knowledge graph.
     #[tool(
-        description = "Create a durable typed knowledge record directly in the project graph; the record is accepted by default unless `status` is supplied. Use this after broad recall or an exact SPARQL check confirms the knowledge is new, and call `align_concepts` first when introducing a term. LINK the record as you capture it: inline `relations` attach it to existing typed nodes atomically — `isMotivatedBy` the Requirement or Constraint that drove the decision, `concerns` the SystemComponent it touches. For an ArchitecturalDecision, capture its cluster in the SAME call: `alternatives_considered` (options you weighed and rejected) and `consequences` (trade-offs that result) are each minted as a typed node and linked — record what you actually weighed; omit when there is none (do not invent). This writes the graph and returns the new record IRI and applied links; run `validate_against_architecture` afterward. Use `capture_decision_point` instead when the record must remain proposed for human ratification.",
+        description = "Create a durable typed knowledge record directly in the project graph; the record is accepted by default unless `status` is supplied. Use this after broad recall or an exact SPARQL check confirms the knowledge is new, and call `align_concepts` first when introducing a term. LINK the record as you capture it: inline `relations` attach it to existing typed nodes atomically — `isMotivatedBy` the Requirement or Constraint that drove the decision, `concerns` the SystemComponent it touches. For an ArchitecturalDecision, capture its cluster in the SAME call: `alternatives_considered` (options you weighed and rejected) and `consequences` (trade-offs that result) are each minted as a typed node and linked — record what you actually weighed; omit when there is none (do not invent). This writes the graph and returns the new record IRI and applied links; run `validate_against_architecture` afterward. If a call may have been interrupted, repeat it unchanged with the `idempotency_key` it was first sent with to get the original record back instead of a duplicate. Use `capture_decision_point` instead when the record must remain proposed for human ratification.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1162,9 +1270,11 @@ impl MooseDevServer {
         Parameters(args): Parameters<RecordDecisionArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let kind = args
-            .kind
-            .unwrap_or_else(|| "ArchitecturalDecision".to_string());
+        let request = match args.request_identity() {
+            Ok(request) => request,
+            Err(message) => return Ok(tool_error(message)),
+        };
+        let kind = args.kind.unwrap_or_else(|| DEFAULT_RECORD_KIND.to_string());
         let title = args.title.trim().to_string();
         if title.is_empty() {
             return Ok(tool_error("`title` must not be empty"));
@@ -1228,15 +1338,37 @@ impl MooseDevServer {
                 labels: &consequences,
             },
         ];
-        match graph::record_decision_with_cluster(
-            &self.state,
-            &input,
-            &relations,
-            &cluster,
-            &agent,
-            now,
-        ) {
-            Ok((outcome, minted)) => {
+        let recorded = match &request {
+            None => graph::record_decision_with_cluster(
+                &self.state,
+                &input,
+                &relations,
+                &cluster,
+                &agent,
+                now,
+            )
+            .map(|(outcome, minted)| graph::RecordedOnce::Created(outcome, minted)),
+            Some(request) => graph::record_decision_once(
+                &self.state,
+                &input,
+                &relations,
+                &cluster,
+                &agent,
+                now,
+                request,
+            ),
+        };
+        match recorded {
+            Ok(graph::RecordedOnce::Existing(existing)) => {
+                // The first request may have died between its commit and this
+                // step. Dense indexing needs no such repair: startup indexes
+                // whatever is missing.
+                if let Err(e) = graph::ensure_capture_provenance(&self.state, &existing.iri) {
+                    tracing::warn!("provenance repair failed for {}: {e}", existing.iri);
+                }
+                Ok(tool_ok(format_existing_record(&kind, &existing)))
+            }
+            Ok(graph::RecordedOnce::Created(outcome, minted)) => {
                 let iri = outcome.iri;
                 // Best-effort edit provenance: who (the MCP client) asserted this,
                 // and when. Post-write — a provenance failure must not fail the
@@ -1245,9 +1377,13 @@ impl MooseDevServer {
                 // retract) exists, fold it into `graph::record_instance` so every
                 // write is provenanced by construction (the agent identity, from
                 // the MCP `context`, would be threaded down then).
-                if let Err(e) =
-                    provenance::record_provenance_at(&self.state.store, &iri, &agent, now)
-                {
+                // A keyed request may be racing its own repeat, which repairs
+                // missing provenance.
+                let provenanced = match &request {
+                    Some(_) => graph::ensure_capture_provenance(&self.state, &iri),
+                    None => provenance::record_provenance_at(&self.state.store, &iri, &agent, now),
+                };
+                if let Err(e) = provenanced {
                     tracing::warn!("provenance write failed for {iri}: {e}");
                 }
                 // Best-effort dense indexing so the new record is reachable by the
@@ -1279,7 +1415,7 @@ impl MooseDevServer {
                     "Recorded {kind} → {iri}{title_note}{edge_note}{suggestion_note}"
                 )))
             }
-            Err(e) => Ok(tool_error(format!("failed to record: {e}"))),
+            Err(e) => Ok(write_error("record", &e)),
         }
     }
 
